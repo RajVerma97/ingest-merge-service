@@ -150,6 +150,7 @@ human-readable `priority_reason`.
 | 2 phones are `N/A`; repeated placeholder phones and duplicate names | kept as source data; identity is `mbr_id`, never name/phone |
 | 3 deceased members all have `outreach_consent=granted` | deceased override suppresses them independently of consent |
 | revoked consent (13) | suppresses regardless of newer granted rows |
+| Stage brief says snapshot date is 2026-12-29, but every export page carries `snapshot_date: "2026-12-23"` | trust the per-page export field; stored `snapshot_date` is 2026-12-23 and claims are applied incrementally after it |
 | claims dated after the 2026-12-23 snapshot (`received_date` 12-25..29) | incremental: applied to gaps if service date is in measure year |
 | `FLU` / `A1C-LAB` claims (`informational`) | recorded for audit, never close a gap |
 | one member has two claims; one still leaves `CBP` open | all claims recorded; only matching snapshot gaps close |
@@ -166,6 +167,9 @@ Totals after clean seed: 112 golden members, 93 worklist-eligible, 16 suppressed
 - Freshness lag is the source sync/export interval (assumed 5–15 minutes) plus
   request commit time, not live events; the service reflects the latest export
   plus any claims/outcomes ingested since.
+- The snapshot date comes from the export's `snapshot_date` field (2026-12-23
+  in the provided files), not from the wall clock or the brief's 2026-12-29
+  reference; claims with 2026 service dates are applied on top incrementally.
 - Measure year is 2026 and tracked gap measures are `CBP` and `GSD`; other
   codes are carried in `open_gaps` but only these can be closed by claims.
 - Event time for a member row is `last_contact_at` when present, otherwise the
