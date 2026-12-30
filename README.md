@@ -208,6 +208,11 @@ go test ./...                          # unit tests (merge rules, plus existing 
 go vet ./...
 ```
 
+`scripts/smoke.sh` (or `make smoke` against compose) exercises end to end:
+health/ready, synthetic member+claim ingest, idempotent replay, lookup,
+provenance+audit, consent suppression, suppressed-outcome 409, worklist, admin
+JSON/HTML and `/metrics`. It uses only synthetic `SMOKE-M-*` rows.
+
 `internal/aco/merge_test.go` covers: newest-event-time per field independent of
 arrival order; empty never overwrites; tie-break by source priority then record
 id; revoked consent and deceased override (including `unknown` not opt-out);

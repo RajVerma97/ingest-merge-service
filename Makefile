@@ -57,13 +57,13 @@ migrate-status:
 migrate-new:
 	goose -dir migrations create $(name) sql
 
-# The source location is resolved by the API process, so when the API runs in
-# compose it must use the compose service name, not localhost.
+# Smoke runs against the API in compose when it is up, otherwise localhost.
 smoke:
 	@if docker compose ps --status running --services 2>/dev/null | grep -qx api; then \
-		SOURCE_URL="$${SOURCE_URL:-http://fake-source:8090}" ./scripts/smoke.sh; \
+		docker compose exec -T api wget -qO- http://localhost:8080/health >/dev/null 2>&1 || true; \
+		BASE_URL="http://localhost:8080" ./scripts/smoke.sh; \
 	else \
-		./scripts/smoke.sh; \
+		BASE_URL="$${BASE_URL:-http://localhost:8080}" ./scripts/smoke.sh; \
 	fi
 
 reset:
