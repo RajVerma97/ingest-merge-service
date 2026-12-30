@@ -1,6 +1,7 @@
 package aco
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -230,4 +231,80 @@ func mustDate(t *testing.T, s string) time.Time {
 		t.Fatalf("parse date %q: %v", s, err)
 	}
 	return d
+}
+
+func TestV2TranslationMapsNestedFieldsAndNormalisesKey(t *testing.T) {
+	var raw memberRowV2
+	if err := json.Unmarshal([]byte(`{
+		"member_key":"syn-m-795743","name":{"given":"Calvin","family":"Ashby"},"sex":"M",
+		"birth_year":1948,"lang":"en","contact":{"phone":"804-555-0199"},
+		"assigned_cm":"Farouk S.","risk":{"score":2.05},"care_gaps":["CBP"],
+		"last_touch":{"at":"2026-11-02T14:00:00Z","outcome":"no_answer"},
+		"consent":{"outreach":"OPT_OUT","updated_at":"2026-12-27T15:10:00Z"},
+		"vital":{"deceased_on":null},"record_updated_at":"2026-12-28T06:00:00Z"
+	}`), &raw); err != nil {
+		t.Fatal(err)
+	}
+	row, meta, reason := raw.toCanonical()
+	if reason != "" {
+		t.Fatalf("unexpected rejection reason %q", reason)
+	}
+	if row.MbrID != "SYN-M-795743" || row.FirstName != "Calvin" || row.LastName != "Ashby" ||
+		row.Phone != "804-555-0199" || row.PreferredLanguage != "en" || row.CareManager != "Farouk S." ||
+		row.OutreachConsent != "revoked" || row.DeceasedDate != nil {
+		t.Fatalf("unexpected canonical row: %+v", row)
+	}
+	if meta.RecordUpdatedAt.Format(time.RFC3339) != "2026-12-28T06:00:00Z" ||
+		meta.ConsentEventTime.Format(time.RFC3339) != "2026-12-27T15:10:00Z" {
+		t.Fatalf("unexpected times: %+v", meta)
+	}
+	if _, _, reason := (memberRowV2{}).toCanonical(); reason != "missing_member_key" {
+		t.Fatalf("expected missing_member_key, got %q", reason)
+	}
+}
+
+func TestMergeV2OverridesPopulatedButNeverClearsNullOrConsent(t *testing.T) {
+	v1 := memberRowFixture(1, SourceMembers, "2026-09-25T15:28:00Z", func(r *memberRow) {
+		r.FirstName, r.LastName = "Kenji", "Iverson"
+		r.Phone = "(216) 555-0136"
+		r.OutreachConsent = "granted"
+		r.DeceasedDate = ptrStr("2026-12-10")
+		r.OpenGaps = []string{"GSD"}
+	})
+	v1.EventTime = mustTime(t, "2026-09-25T15:28:00Z")
+	v2Row := memberRow{
+		MbrID: "SYN-M-1", FirstName: "Rosa", LastName: "Quintero", Sex: "F",
+		PreferredLanguage: "es", Phone: "804-555-0142", CareManager: "Dube N.",
+		RiskScore: ptrFloat(2.41), OpenGaps: []string{"CBP", "GSD"},
+		OutreachConsent: "unknown", // NOT_RECORDED must not wipe granted
+	}
+	v2 := rawMember{
+		ID: 2, Source: SourceMembersV2, Row: v2Row,
+		EventTime:        mustTime(t, "2026-12-28T06:00:00Z"),
+		ConsentEventTime: timePtr(mustTime(t, "2025-03-01T00:00:00Z")),
+	}
+	state := mergeMember([]rawMember{v1, v2}, nil, nil, map[string]int{SourceMembersV2: 25, SourceMembers: 20}, 2026)
+	if state.FirstName != "Rosa" || state.CareManager != "Dube N." || state.RiskScore != 2.41 {
+		t.Fatalf("newer v2 populated fields should win: %+v", state)
+	}
+	if state.LastContactAt == nil || !state.LastContactAt.Equal(mustTime(t, "2026-09-25T15:28:00Z")) {
+		t.Fatalf("null v2 last_touch wiped v1 contact: %v", state.LastContactAt)
+	}
+	if state.DeceasedDate == nil || *state.DeceasedDate != "2026-12-10" || !state.Suppressed {
+		t.Fatalf("null v2 deceased cleared v1 deceased: %+v", state)
+	}
+	if state.OutreachConsent != "granted" {
+		t.Fatalf("NOT_RECORDED v2 consent overwrote v1 granted: %q", state.OutreachConsent)
+	}
+
+	// A newer OPT_OUT always revokes, overriding v1 granted.
+	v2Revoked := v2
+	v2Revoked.ID = 3
+	v2Revoked.Row.OutreachConsent = "revoked"
+	v2Revoked.ConsentEventTime = timePtr(mustTime(t, "2026-12-27T15:10:00Z"))
+	state = mergeMember([]rawMember{v1, v2Revoked}, nil, nil, map[string]int{SourceMembersV2: 25, SourceMembers: 20}, 2026)
+	if state.OutreachConsent != "revoked" || !state.Suppressed ||
+		state.Provenance["outreach_consent"].Source != SourceMembersV2 {
+		t.Fatalf("v2 OPT_OUT should revoke and suppress: %+v", state.Provenance["outreach_consent"])
+	}
 }

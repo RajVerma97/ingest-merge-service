@@ -60,9 +60,14 @@ func (h *Handler) ingest(c *gin.Context, dataset string) {
 		httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "Idempotency-Key is too long")
 		return
 	}
+	schemaVersion := strings.TrimSpace(c.GetHeader("X-Schema-Version"))
+	if schemaVersion == "" {
+		schemaVersion = strings.TrimSpace(c.Query("schema_version"))
+	}
 	resp, replayed, err := h.service.Ingest(ctx, IngestInput{
 		TenantSlug:     tenantFrom(c),
 		Dataset:        dataset,
+		SchemaVersion:  schemaVersion,
 		IdempotencyKey: key,
 		Body:           body,
 	})
@@ -293,12 +298,13 @@ var adminTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
 
 <h2 style="font-size:1.05rem">Ingest runs</h2>
 <table>
-<thead><tr><th>Run ID</th><th>Dataset</th><th>Status</th><th>Received</th><th>Landed</th><th>Duplicate</th><th>Rejected</th><th>Golden changed</th><th>Started</th><th>Completed</th></tr></thead>
+<thead><tr><th>Run ID</th><th>Dataset</th><th>Schema</th><th>Status</th><th>Received</th><th>Landed</th><th>Duplicate</th><th>Rejected</th><th>Golden changed</th><th>Started</th><th>Completed</th></tr></thead>
 <tbody>
 {{range .Runs}}
 <tr>
   <td><code>{{.ID}}</code></td>
   <td>{{.Dataset}}</td>
+  <td>{{.SchemaVersion}}</td>
   <td>{{.Status}}</td>
   <td>{{.RecordsReceived}}</td>
   <td>{{.RecordsLanded}}</td>
@@ -309,8 +315,26 @@ var adminTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
   <td class="muted">{{tsp .CompletedAt}}</td>
 </tr>
 {{else}}
-<tr><td colspan="10" class="muted">No ingest runs yet.</td></tr>
+<tr><td colspan="11" class="muted">No ingest runs yet.</td></tr>
 {{end}}
+</tbody>
+</table>
+
+<h2 style="font-size:1.05rem; margin-top:1.75rem">v1 / v2 reconciliation</h2>
+<table>
+<thead><tr><th>v1 members</th><th>v2 members</th><th>Overlap</th><th>v1 only</th><th>v2 only</th><th>v1 raw rows</th><th>v2 raw rows</th><th>Golden members</th><th>Care managers</th></tr></thead>
+<tbody>
+<tr>
+  <td>{{.Reconciliation.V1Members}}</td>
+  <td>{{.Reconciliation.V2Members}}</td>
+  <td>{{.Reconciliation.OverlapMembers}}</td>
+  <td>{{.Reconciliation.V1OnlyMembers}}</td>
+  <td>{{.Reconciliation.V2OnlyMembers}}</td>
+  <td>{{.Reconciliation.V1RawRows}}</td>
+  <td>{{.Reconciliation.V2RawRows}}</td>
+  <td>{{.Reconciliation.GoldenMembers}}</td>
+  <td>{{.Reconciliation.CareManagers}}</td>
+</tr>
 </tbody>
 </table>
 
@@ -398,13 +422,14 @@ var homeTemplate = template.Must(template.New("home").Parse(`<!doctype html>
 <h2>Sample queries (seeded tenant)</h2>
 <ul>
   <li><a href="/v1/members/SYN-M-885588">/v1/members/SYN-M-885588</a> — golden member + provenance + claims + outcomes + audit</li>
+  <li><a href="/v1/members/SYN-M-990101">/v1/members/SYN-M-990101</a> — v2-only member merged from the v2 export</li>
   <li><a href="/v1/members?care_manager=Gomez%20L.">/v1/members?care_manager=Gomez L.</a> — search/filter</li>
   <li><a href="/v1/worklist?care_manager=Gomez%20L.">/v1/worklist?care_manager=Gomez L.</a> — prioritised worklist</li>
   <li><a href="/v1/care-managers">/v1/care-managers</a> — per-manager counts</li>
 </ul>
 
 <h2>Ingest</h2>
-<p class="muted"><code>POST /v1/ingest/members</code> and <code>POST /v1/ingest/claims</code> accept the export JSON with an optional <code>Idempotency-Key</code>. Re-uploads are no-ops. See the README for curl examples.</p>
+<p class="muted"><code>POST /v1/ingest/members</code> accepts both v1 and Northstar v2 member exports side by side (v2 is auto-detected; pin with <code>X-Schema-Version: v2</code>); <code>POST /v1/ingest/claims</code> accepts the claims export. Both take an optional <code>Idempotency-Key</code>; re-uploads are no-ops. See the README for curl examples.</p>
 
 <p class="muted">Synthetic data only. PHI-shaped fields are never logged or placed in URLs. Free Render instance: first request after idle may take 30–60s.</p>
 </body>
