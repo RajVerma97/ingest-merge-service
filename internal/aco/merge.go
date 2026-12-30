@@ -21,6 +21,12 @@ type rawClaim struct {
 	ServiceDate time.Time
 }
 
+type rawOutcome struct {
+	ID         int64
+	Outcome    string
+	OccurredAt time.Time
+}
+
 // goldenState is the materialized golden member record plus per-field
 // provenance and the claims that affected it.
 type goldenState struct {
@@ -45,6 +51,7 @@ type goldenState struct {
 	SnapshotDate       *string
 	Provenance         map[string]provenanceResponse
 	Claims             []claimResponse
+	Outcomes           []outcomeResponse
 }
 
 type pickMeta struct {
@@ -92,7 +99,7 @@ func betterCandidate(et time.Time, prio int, rawID int64, best pickMeta, hasBest
 //   - outreach_consent=revoked and any populated deceased_date override all
 //   - claims never change demographics; a qualifying claim (code is a snapshot
 //     open measure and service_date is in the measure year) closes that gap
-func mergeMember(rows []rawMember, claims []rawClaim, priorities map[string]int, measureYear int) goldenState {
+func mergeMember(rows []rawMember, claims []rawClaim, outcomes []rawOutcome, priorities map[string]int, measureYear int) goldenState {
 	out := goldenState{
 		OutreachConsent:  "unknown",
 		Provenance:       map[string]provenanceResponse{},
@@ -188,43 +195,61 @@ func mergeMember(rows []rawMember, claims []rawClaim, priorities map[string]int,
 		}
 	}
 
-	// last_contact_at (nullable) + last_contact_outcome
+	// last_contact_at + last_contact_outcome: the newest contact event wins.
+	// Candidates are member snapshot rows that carry a last_contact_at and
+	// locally persisted outreach outcomes; both fields come from the winner.
 	{
-		var lcMeta, ocMeta pickMeta
-		lcHas, ocHas := false, false
-		var lcVal time.Time
-		var ocVal string
+		var bestMeta pickMeta
+		hasBest := false
+		var bestAt time.Time
+		var bestOutcome string
 		for _, r := range rows {
-			meta := pickMeta{RawID: r.ID, Source: r.Source, Priority: priorityFor(priorities, r.Source), EventTime: r.EventTime}
-			if r.Row.LastContactAt != nil && strings.TrimSpace(*r.Row.LastContactAt) != "" {
-				if t, err := time.Parse(time.RFC3339, *r.Row.LastContactAt); err == nil {
-					if ok, reason := betterCandidate(meta.EventTime, meta.Priority, meta.RawID, lcMeta, lcHas); ok {
-						meta.Reason = reason
-						lcMeta, lcVal, lcHas = meta, t, true
-					}
-				}
+			if r.Row.LastContactAt == nil || strings.TrimSpace(*r.Row.LastContactAt) == "" {
+				continue
 			}
-			if r.Row.LastContactOutcome != nil && strings.TrimSpace(*r.Row.LastContactOutcome) != "" {
-				if ok, reason := betterCandidate(meta.EventTime, meta.Priority, meta.RawID, ocMeta, ocHas); ok {
-					meta.Reason = reason
-					ocMeta, ocVal, ocHas = meta, strings.TrimSpace(*r.Row.LastContactOutcome), true
+			t, err := time.Parse(time.RFC3339, strings.TrimSpace(*r.Row.LastContactAt))
+			if err != nil {
+				continue
+			}
+			meta := pickMeta{RawID: r.ID, Source: r.Source, Priority: priorityFor(priorities, r.Source), EventTime: r.EventTime}
+			if ok, reason := betterCandidate(meta.EventTime, meta.Priority, meta.RawID, bestMeta, hasBest); ok {
+				meta.Reason = reason
+				bestMeta, bestAt, hasBest = meta, t.UTC(), true
+				bestOutcome = ""
+				if r.Row.LastContactOutcome != nil {
+					bestOutcome = strings.TrimSpace(*r.Row.LastContactOutcome)
 				}
 			}
 		}
-		if lcHas {
-			tc := lcVal.UTC()
+		for _, o := range outcomes {
+			oc := strings.TrimSpace(o.Outcome)
+			if oc == "" {
+				continue
+			}
+			meta := pickMeta{RawID: o.ID, Source: SourceOutcome, Priority: priorityFor(priorities, SourceOutcome), EventTime: o.OccurredAt.UTC()}
+			if ok, reason := betterCandidate(meta.EventTime, meta.Priority, meta.RawID, bestMeta, hasBest); ok {
+				meta.Reason = reason
+				bestMeta, bestAt, bestOutcome, hasBest = meta, o.OccurredAt.UTC(), oc, true
+			}
+		}
+		if hasBest {
+			tc := bestAt
 			out.LastContactAt = &tc
 			out.Provenance["last_contact_at"] = provenanceResponse{
-				Field: "last_contact_at", Source: lcMeta.Source, Value: tc.Format(time.RFC3339),
-				EventTime: timePtr(lcMeta.EventTime), Reason: lcMeta.Reason,
+				Field: "last_contact_at", Source: bestMeta.Source, Value: tc.Format(time.RFC3339),
+				EventTime: timePtr(tc), Reason: bestMeta.Reason,
+			}
+			if bestOutcome != "" {
+				oc := bestOutcome
+				out.LastContactOutcome = &oc
+				out.Provenance["last_contact_outcome"] = provenanceResponse{
+					Field: "last_contact_outcome", Source: bestMeta.Source, Value: oc,
+					EventTime: timePtr(tc), Reason: bestMeta.Reason,
+				}
 			}
 		}
-		if ocHas {
-			out.LastContactOutcome = &ocVal
-			out.Provenance["last_contact_outcome"] = provenanceResponse{
-				Field: "last_contact_outcome", Source: ocMeta.Source, Value: ocVal,
-				EventTime: timePtr(ocMeta.EventTime), Reason: ocMeta.Reason,
-			}
+		for _, o := range outcomes {
+			out.Outcomes = append(out.Outcomes, outcomeResponse{ID: o.ID, Outcome: o.Outcome, OccurredAt: o.OccurredAt.UTC()})
 		}
 	}
 

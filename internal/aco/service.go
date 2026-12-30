@@ -510,7 +510,27 @@ func (s *Service) recomputeMember(ctx context.Context, tx pgx.Tx, tenantID int64
 		return false, err
 	}
 
-	state := mergeMember(rawRows, claims, s.priorities, MeasureYear)
+	outcomeRows, err := tx.Query(ctx, `SELECT id, outcome, occurred_at FROM member_outcomes
+		WHERE tenant_id = $1 AND mbr_id = $2 ORDER BY occurred_at, id`, tenantID, mbrID)
+	if err != nil {
+		return false, err
+	}
+	var outcomes []rawOutcome
+	for outcomeRows.Next() {
+		var o rawOutcome
+		if err := outcomeRows.Scan(&o.ID, &o.Outcome, &o.OccurredAt); err != nil {
+			outcomeRows.Close()
+			return false, err
+		}
+		o.OccurredAt = o.OccurredAt.UTC()
+		outcomes = append(outcomes, o)
+	}
+	outcomeRows.Close()
+	if err := outcomeRows.Err(); err != nil {
+		return false, err
+	}
+
+	state := mergeMember(rawRows, claims, outcomes, s.priorities, MeasureYear)
 
 	old, found, err := loadGolden(ctx, tx, tenantID, mbrID)
 	if err != nil {
@@ -900,7 +920,176 @@ func (s *Service) GetMember(ctx context.Context, tenantSlug, mbrID string) (memb
 	if err := crows.Err(); err != nil {
 		return memberResponse{}, err
 	}
+
+	orows, err := s.db.Query(ctx, `SELECT id, mbr_id, outcome, occurred_at, note FROM member_outcomes
+		WHERE tenant_id=$1 AND mbr_id=$2 ORDER BY occurred_at, id`, t.ID, mbrID)
+	if err != nil {
+		return memberResponse{}, fmt.Errorf("load outcomes: %w", err)
+	}
+	for orows.Next() {
+		var o outcomeResponse
+		if err := orows.Scan(&o.ID, &o.MbrID, &o.Outcome, &o.OccurredAt, &o.Note); err != nil {
+			orows.Close()
+			return memberResponse{}, err
+		}
+		o.OccurredAt = o.OccurredAt.UTC()
+		r.Outcomes = append(r.Outcomes, o)
+	}
+	orows.Close()
+	if err := orows.Err(); err != nil {
+		return memberResponse{}, err
+	}
+
+	arows, err := s.db.Query(ctx, `SELECT field, old_value, new_value, source, event_time, reason, created_at
+		FROM member_merge_audit WHERE tenant_id=$1 AND mbr_id=$2 ORDER BY id DESC LIMIT 50`, t.ID, mbrID)
+	if err != nil {
+		return memberResponse{}, fmt.Errorf("load audit: %w", err)
+	}
+	for arows.Next() {
+		var a auditResponse
+		var oldRaw, newRaw []byte
+		if err := arows.Scan(&a.Field, &oldRaw, &newRaw, &a.Source, &a.EventTime, &a.Reason, &a.CreatedAt); err != nil {
+			arows.Close()
+			return memberResponse{}, err
+		}
+		if len(oldRaw) > 0 {
+			_ = json.Unmarshal(oldRaw, &a.OldValue)
+		}
+		if len(newRaw) > 0 {
+			_ = json.Unmarshal(newRaw, &a.NewValue)
+		}
+		r.Audit = append(r.Audit, a)
+	}
+	arows.Close()
+	if err := arows.Err(); err != nil {
+		return memberResponse{}, err
+	}
 	return r, nil
+}
+
+// LogOutcome persists a local outreach outcome (the source export does not
+// implement POST /v1/outcomes). Outcomes are contact events: the newest one
+// can replace last_contact_at/outcome during the merge and lowers staleness in
+// the priority score. Suppressed members (revoked consent or deceased) are
+// rejected so we never record outreach to someone we must not contact.
+func (s *Service) LogOutcome(ctx context.Context, in logOutcomeInput) (outcomeResponse, bool, error) {
+	start := time.Now()
+	_ = start
+	ctx, span := tracing.Start(ctx, "aco.Service.LogOutcome")
+	defer span.End()
+
+	mbrID := strings.TrimSpace(in.MbrID)
+	if mbrID == "" {
+		return outcomeResponse{}, false, httpx.NewError(http.StatusBadRequest, "BAD_REQUEST", "mbr_id is required")
+	}
+	outcome := strings.ToLower(strings.TrimSpace(in.Outcome))
+	if outcome == "" {
+		return outcomeResponse{}, false, httpx.NewError(http.StatusBadRequest, "BAD_REQUEST", "outcome is required")
+	}
+	if len(outcome) > 64 {
+		return outcomeResponse{}, false, httpx.NewError(http.StatusBadRequest, "BAD_REQUEST", "outcome must be at most 64 characters")
+	}
+	note := strings.TrimSpace(in.Note)
+	if len(note) > 500 {
+		return outcomeResponse{}, false, httpx.NewError(http.StatusBadRequest, "BAD_REQUEST", "note must be at most 500 characters")
+	}
+	occurred := time.Now().UTC().Truncate(time.Microsecond)
+	if in.OccurredAt != nil {
+		occurred = in.OccurredAt.UTC().Truncate(time.Microsecond)
+	}
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return outcomeResponse{}, false, fmt.Errorf("begin outcome tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	t, err := s.resolveTenant(ctx, tx, in.TenantSlug)
+	if err != nil {
+		return outcomeResponse{}, false, err
+	}
+	lockKey := fmt.Sprintf("%d:%s", t.ID, mbrID)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey); err != nil {
+		return outcomeResponse{}, false, fmt.Errorf("advisory lock: %w", err)
+	}
+
+	var suppressed bool
+	var consent string
+	err = tx.QueryRow(ctx, `SELECT suppressed, outreach_consent FROM golden_members
+		WHERE tenant_id=$1 AND mbr_id=$2`, t.ID, mbrID).Scan(&suppressed, &consent)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return outcomeResponse{}, false, ErrMemberNotFound
+	}
+	if err != nil {
+		return outcomeResponse{}, false, err
+	}
+	if suppressed {
+		return outcomeResponse{}, false, ErrMemberSuppressed
+	}
+
+	scope := "outcome:" + t.Slug
+	if in.IdempotencyKey != "" {
+		saved, isNew, err := s.idem.Claim(ctx, tx, scope, in.IdempotencyKey, map[string]any{
+			"tenant": t.Slug, "mbr_id": mbrID, "outcome": outcome,
+			"occurred_at": occurred.Format(time.RFC3339Nano), "note": note,
+		})
+		if err != nil {
+			if errors.Is(err, idempotency.ErrConflict) {
+				return outcomeResponse{}, false, httpx.NewError(http.StatusConflict, "IDEMPOTENCY_CONFLICT", "idempotency key reused with a different payload")
+			}
+			return outcomeResponse{}, false, fmt.Errorf("claim outcome idempotency key: %w", err)
+		}
+		if !isNew {
+			var savedResp outcomeResponse
+			if err := json.Unmarshal(saved, &savedResp); err != nil {
+				return outcomeResponse{}, false, err
+			}
+			savedResp.Duplicate = true
+			return savedResp, true, nil
+		}
+	}
+
+	resp := outcomeResponse{MbrID: mbrID, Outcome: outcome, OccurredAt: occurred, Note: note}
+	err = tx.QueryRow(ctx, `INSERT INTO member_outcomes (tenant_id, mbr_id, outcome, occurred_at, note)
+		VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (tenant_id, mbr_id, occurred_at, outcome) DO NOTHING
+		RETURNING id`, t.ID, mbrID, outcome, occurred, note).Scan(&resp.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		resp.Duplicate = true
+		_ = tx.QueryRow(ctx, `SELECT id FROM member_outcomes
+			WHERE tenant_id=$1 AND mbr_id=$2 AND outcome=$3 AND occurred_at=$4`,
+			t.ID, mbrID, outcome, occurred).Scan(&resp.ID)
+	} else if err != nil {
+		return outcomeResponse{}, false, fmt.Errorf("insert outcome: %w", err)
+	} else {
+		if _, err := s.recomputeMember(ctx, tx, t.ID, mbrID); err != nil {
+			return outcomeResponse{}, false, err
+		}
+	}
+
+	// Load the refreshed golden summary inside the transaction.
+	var summary memberSummary
+	row := tx.QueryRow(ctx, `SELECT `+summaryColumns+` FROM golden_members WHERE tenant_id=$1 AND mbr_id=$2`, t.ID, mbrID)
+	summary, err = scanSummary(row)
+	if err != nil {
+		return outcomeResponse{}, false, err
+	}
+	resp.Member = &summary
+
+	if in.IdempotencyKey != "" && !resp.Duplicate {
+		if err := s.idem.Save(ctx, tx, scope, in.IdempotencyKey, resp); err != nil {
+			return outcomeResponse{}, false, fmt.Errorf("save outcome idempotent response: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return outcomeResponse{}, false, fmt.Errorf("commit outcome tx: %w", err)
+	}
+	if resp.Duplicate {
+		return resp, false, nil
+	}
+	logger.InfoCtx(ctx, "outreach outcome logged",
+		zap.String("tenant", t.Slug), zap.String("outcome", outcome), zap.Bool("suppressed", false))
+	return resp, false, nil
 }
 
 func (s *Service) ListMembers(ctx context.Context, f ListFilter) (listResponse, error) {

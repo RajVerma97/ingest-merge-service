@@ -11,6 +11,8 @@ func RegisterRoutes(router *gin.Engine, h *Handler) {
 
 	v1.GET("/members", h.ListMembers)
 	v1.GET("/members/:mbr_id", h.GetMember)
+	v1.POST("/outcomes", h.LogOutcome)
+	v1.POST("/members/:mbr_id/outcomes", h.LogOutcome)
 	v1.GET("/worklist", h.Worklist)
 	v1.GET("/care-managers", h.CareManagers)
 

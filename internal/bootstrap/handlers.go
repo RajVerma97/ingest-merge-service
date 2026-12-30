@@ -14,6 +14,7 @@ func (a *App) initHandlers() Handlers {
 	acoService := aco.NewService(a.DB, idem, map[string]int{
 		aco.SourceMembers: 20,
 		aco.SourceClaims:  10,
+		aco.SourceOutcome: 30,
 	})
 	return Handlers{
 		ACO: aco.NewHandler(acoService),

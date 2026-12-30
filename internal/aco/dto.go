@@ -16,6 +16,7 @@ const (
 
 	SourceMembers = "members_api"
 	SourceClaims  = "claims_api"
+	SourceOutcome = "outreach_outcome"
 
 	StatusPending   = "PENDING"
 	StatusRunning   = "RUNNING"
@@ -28,9 +29,10 @@ const (
 )
 
 var (
-	ErrTenantNotFound = httpx.NewError(http.StatusNotFound, "TENANT_NOT_FOUND", "tenant not found")
-	ErrMemberNotFound = httpx.NewError(http.StatusNotFound, "MEMBER_NOT_FOUND", "member not found")
-	ErrBadRequest     = httpx.NewError(http.StatusBadRequest, "BAD_REQUEST", "invalid request")
+	ErrTenantNotFound   = httpx.NewError(http.StatusNotFound, "TENANT_NOT_FOUND", "tenant not found")
+	ErrMemberNotFound   = httpx.NewError(http.StatusNotFound, "MEMBER_NOT_FOUND", "member not found")
+	ErrBadRequest       = httpx.NewError(http.StatusBadRequest, "BAD_REQUEST", "invalid request")
+	ErrMemberSuppressed = httpx.NewError(http.StatusConflict, "MEMBER_SUPPRESSED", "member is suppressed (revoked consent or deceased); outreach outcomes cannot be logged")
 )
 
 // memberRow is the source export shape for one member (synthetic test data).
@@ -96,6 +98,32 @@ type provenanceResponse struct {
 	Reason    string     `json:"reason"`
 }
 
+type outcomeRow struct {
+	MbrID      string  `json:"mbr_id"`
+	Outcome    string  `json:"outcome"`
+	OccurredAt *string `json:"occurred_at"`
+	Note       string  `json:"note"`
+}
+
+type outcomeResponse struct {
+	ID         int64          `json:"id"`
+	MbrID      string         `json:"mbr_id"`
+	Outcome    string         `json:"outcome"`
+	OccurredAt time.Time      `json:"occurred_at"`
+	Note       string         `json:"note"`
+	Duplicate  bool           `json:"duplicate,omitempty"`
+	Member     *memberSummary `json:"member,omitempty"`
+}
+
+type logOutcomeInput struct {
+	TenantSlug     string
+	MbrID          string
+	Outcome        string
+	OccurredAt     *time.Time
+	Note           string
+	IdempotencyKey string
+}
+
 type claimResponse struct {
 	Code         string  `json:"code"`
 	ServiceDate  string  `json:"service_date"`
@@ -131,6 +159,18 @@ type memberResponse struct {
 	UpdatedAt          time.Time            `json:"updated_at"`
 	Provenance         []provenanceResponse `json:"provenance,omitempty"`
 	Claims             []claimResponse      `json:"claims,omitempty"`
+	Outcomes           []outcomeResponse    `json:"outcomes,omitempty"`
+	Audit              []auditResponse      `json:"audit,omitempty"`
+}
+
+type auditResponse struct {
+	Field     string     `json:"field"`
+	OldValue  any        `json:"old_value,omitempty"`
+	NewValue  any        `json:"new_value,omitempty"`
+	Source    string     `json:"source"`
+	EventTime *time.Time `json:"event_time,omitempty"`
+	Reason    string     `json:"reason"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 type memberSummary struct {

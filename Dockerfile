@@ -11,7 +11,6 @@ FROM alpine:3.23
 RUN apk add --no-cache ca-certificates && adduser -D -u 10001 app
 WORKDIR /app
 COPY --from=build /out/ /app/
-COPY fixtures ./fixtures
 USER app
 EXPOSE 8080
 CMD ["/app/api"]

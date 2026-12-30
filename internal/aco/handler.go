@@ -365,3 +365,47 @@ func (h *Handler) Ready(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "ready", "postgres": "ok"})
 }
+
+// LogOutcome persists an outreach outcome for a member.
+func (h *Handler) LogOutcome(c *gin.Context) {
+	ctx, span := tracing.Start(c.Request.Context(), "aco.Handler.LogOutcome")
+	defer span.End()
+	c.Request = c.Request.WithContext(ctx)
+
+	var req outcomeRow
+	if err := c.ShouldBindJSON(&req); err != nil {
+		httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "request body must be valid JSON")
+		return
+	}
+	mbrID := strings.TrimSpace(c.Param("mbr_id"))
+	if mbrID == "" {
+		mbrID = strings.TrimSpace(req.MbrID)
+	}
+	var occurred *time.Time
+	if req.OccurredAt != nil && strings.TrimSpace(*req.OccurredAt) != "" {
+		t, err := time.Parse(time.RFC3339, strings.TrimSpace(*req.OccurredAt))
+		if err != nil {
+			httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "occurred_at must be RFC3339")
+			return
+		}
+		occurred = &t
+	}
+	key := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if len(key) > 200 {
+		httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "Idempotency-Key is too long")
+		return
+	}
+	resp, replayed, err := h.service.LogOutcome(ctx, logOutcomeInput{
+		TenantSlug: tenantFrom(c), MbrID: mbrID, Outcome: req.Outcome,
+		OccurredAt: occurred, Note: req.Note, IdempotencyKey: key,
+	})
+	if err != nil {
+		httpx.FailureResponse(c, err)
+		return
+	}
+	status := http.StatusCreated
+	if replayed || resp.Duplicate {
+		status = http.StatusOK
+	}
+	httpx.SuccessResponse(c, status, resp)
+}

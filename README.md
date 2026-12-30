@@ -1,270 +1,254 @@
-# golang-boilerplate
+# Sierra Vista ACO — idempotent ingest-and-merge service
 
-Generic Go HTTP service template with a Postgres-first ingest-and-merge
-skeleton: idempotent ingest runs over paginated sources, an append-only raw
-layer, a configurable merge step that produces golden records with field
-provenance and conflict tracking, and read endpoints for those records.
+Backend service that ingests the Sierra Vista ACO member pages and recent claims
+into tenant-scoped golden member records, applies consent/deceased suppression
+and claim gap closure, and serves lookup, search, care-manager worklists and an
+admin status view.
 
-All data in `fixtures/` and `internal/fakesource` is synthetic.
+- **Deployed URL:** https://ingest-merge-service.onrender.com (Render free tier; cold start ~30–60s after idle)
+- **Seeded tenant:** `sierra-vista` (default; select another with `X-Tenant` header or `?tenant=`)
+- **Admin view:** https://ingest-merge-service.onrender.com/admin (HTML) and `/v1/admin/status` (JSON)
+- **Repo:** https://github.com/RajVerma97/ingest-merge-service
 
-## Layout
+The member exports are synthetic PHI-shaped data and are **not committed** to
+this public repo. They are loaded through the ingest API (see below).
 
-```
-cmd/api/               HTTP API entrypoint
-cmd/fake-source/       Synthetic paginated source for local demos
-internal/bootstrap/    App wiring (config, db, handlers, middleware, routes)
-internal/config/       Env config
-internal/db/           pgx pool, embedded goose migrations, WithTx helper
-internal/logger/       zap logger (ctx helpers attach trace_id)
-internal/metrics/      Prometheus collectors (/metrics)
-internal/tracing/      OpenTelemetry setup, W3C traceparent, OTLP export
-internal/httpx/        JSON response envelope and error mapping
-internal/idempotency/  Idempotency-Key claim/response in the caller's tx
-internal/server/       http.Server lifecycle
-internal/ingest/       runs (routes, handler, service, repo) + schema mapping
-internal/ingest/source HTTP paginated fetcher and file reader
-internal/merge/        survivorship, provenance, conflict detection (pure logic)
-internal/golden/       golden record read endpoints + remerge endpoint
-migrations/            embedded goose SQL migrations
-fixtures/              synthetic single-page exports (v1 and v2)
-scripts/               smoke.sh, reset-dev.sh
-```
+## How to run
 
-## Quick start (Docker Compose)
-
-Requires Docker Desktop, `curl` and `jq`.
+### Deployed (already seeded)
 
 ```bash
-docker compose up -d --build
-make smoke
+BASE=https://ingest-merge-service.onrender.com
+curl -s $BASE/health
+curl -s $BASE/v1/admin/status | jq '.data.counts'
+curl -s "$BASE/v1/members/SYN-M-885588" | jq '.data | {mbr_id, open_gaps, outreach_consent, suppressed}'
+curl -s "$BASE/v1/worklist?care_manager=Gomez%20L." | jq '.data.items[:5]'
 ```
 
-| Service | URL | Purpose |
-| --- | --- | --- |
-| `api` | http://localhost:8080 | HTTP API; Prometheus at `/metrics` |
-| `fake-source` | http://localhost:8090 | Synthetic paginated exports (`/export/:source/:v1\|v2`) |
-| `jaeger` | http://localhost:16686 | Trace UI (OTLP/HTTP on 4318, gRPC on `jaeger:4317`) |
-| `postgres` | localhost:54322 | Database (`postgres`/`postgres`, db `app`) |
+If the free instance is asleep the first request can take 30–60s.
 
-The compose API exports traces to the bundled Jaeger service (`OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318`).
-Trigger some traffic (`make smoke`), then open http://localhost:16686, pick
-service `golang-boilerplate`, and inspect a trace: the server span is
-`<METHOD> <route>` and its children are `source.fetch` client spans with
-`traceparent` propagation.
-
-Migrations run automatically when the API boots. `make reset` drops the
-database volume for a clean slate.
-
-`make smoke` is safe to re-run on an existing database; on a re-run the
-`records_landed` counters are 0 because raw records are deduplicated. It sets
-`SOURCE_URL=http://fake-source:8090` automatically when the API runs in
-compose, because the API resolves the ingest `location` from inside its own
-container network.
-
-## Local run (without containers for the API)
+### Local (Docker Compose)
 
 ```bash
-docker compose up -d postgres jaeger   # or any Postgres you have
-cp .env.example .env                   # exported by the Makefile
-# .env: set OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 to see traces in Jaeger
-make fake-source                       # terminal 1, listens on :8090
-make run                               # terminal 2, listens on :8080
-./scripts/smoke.sh
+docker compose up -d --build          # api on :8080, Postgres on :54322, Jaeger UI on :16686
+curl -s localhost:8080/health
+# Seed from the downloaded stage files (not in the repo):
+DATA_DIR=~/Downloads/stage-2 bash scripts/seed.sh http://localhost:8080
 ```
 
-## Environment variables
+Or run the binary directly with a Postgres URL:
 
-| Variable | Default | Notes |
-| --- | --- | --- |
-| `APP_ENV` | `production` | `development` enables console logs by default |
-| `PORT` | `8080` | API listen port |
-| `SERVER_SHUTDOWN_TIMEOUT` | `8s` | graceful shutdown timeout |
-| `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | zap level / `json` or `console` |
-| `FAKE_SOURCE_PORT` | `8090` | port for `cmd/fake-source` |
-| `DATABASE_URL` | empty | if set, overrides the discrete `DB_*` fields |
-| `DB_HOST` / `DB_PORT` | `localhost` / `5432` | Postgres host and port |
-| `DB_USER` / `DB_PASSWORD` / `DB_NAME` | `postgres` / `postgres` / `app` | Postgres credentials |
-| `DB_SSLMODE` | `disable` | `require` on managed Postgres |
-| `DB_MAX_CONNS` | `10` | pgx pool size |
-| `DB_TIMEOUT` | `5s` | connect timeout |
-| `SOURCE_HTTP_TIMEOUT` | `10s` | per-attempt timeout for source pages |
-| `SOURCE_MAX_RETRIES` | `3` | retries for network errors, 429 and 5xx |
-| `SOURCE_RETRY_BACKOFF` | `200ms` | base backoff; doubles per attempt |
-| `MAX_PAGES_PER_RUN` | `500` | hard cap on pages per ingest run |
-| `SOURCE_PAGE_LIMIT` | `0` | `0` omits `limit`; otherwise sent as `?limit=` |
-| `SOURCE_PRIORITIES` | `alpha:10,beta:20` | higher wins field conflicts |
-| `OTEL_SERVICE_NAME` | `golang-boilerplate` | `service.name` on spans/resource |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | empty | OTLP/HTTP collector base URL (e.g. `http://localhost:4318`); empty = no export |
-| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | empty | full traces URL; takes precedence over the base endpoint |
-| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | sampling ratio `0..1` (parent-based) |
-| `OTEL_SDK_DISABLED` | `false` | `true` turns tracing into a no-op |
-| `OTEL_EXPORTER_OTLP_HEADERS` | unset | standard OTLP auth headers, read by the exporter |
+```bash
+DATABASE_URL='postgres://postgres:postgres@localhost:54322/app?sslmode=disable' go run ./cmd/api
+```
+
+Migrations are embedded (goose) and run automatically at boot under a Postgres
+session lock.
+
+## Seeding / ingest API
+
+Re-ingesting the same files is idempotent at two levels:
+
+1. **Natural content dedupe** — raw member rows are unique on
+   `(tenant, source, mbr_id, content_hash)`; claims on `(tenant, claim_key)`.
+   Re-uploading without any header lands 0 rows, changes 0 golden records and
+   leaves counts/versions untouched.
+2. **`Idempotency-Key`** — an optional header; replaying the same key + payload
+   returns the original run response (`replayed: true`) without reprocessing.
+   Same key + different payload returns `409 IDEMPOTENCY_CONFLICT`.
+
+```bash
+BASE=http://localhost:8080
+for i in 1 2 3 4 5; do
+  curl -s -X POST "$BASE/v1/ingest/members" \
+    -H 'Content-Type: application/json' -H "Idempotency-Key: members-page-$i" \
+    --data-binary @members_page_$i.json | jq '.data | {records_received, records_landed, records_duplicate, records_rejected, golden_changed}'
+done
+curl -s -X POST "$BASE/v1/ingest/claims" \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: recent-claims-1' \
+  --data-binary @recent_claims.json | jq '.data'
+```
+
+Each upload is one transaction: raw insert, golden recompute, provenance,
+audit, counters and idempotency record commit together or not at all.
 
 ## API
 
-All responses are `{"success":true,"data":...}` or
-`{"success":false,"error":{"code":"...","message":"..."}}`, including unknown
-routes (`404 NOT_FOUND`) and unsupported methods (`405 METHOD_NOT_ALLOWED`).
-Every response carries `X-Request-ID` (echoes the request header if given).
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | liveness + Postgres ping |
+| GET | `/ready` | readiness (DB reachable) |
+| POST | `/v1/ingest/members` | ingest one members page JSON |
+| POST | `/v1/ingest/claims` | ingest recent claims JSON |
+| GET | `/v1/runs/:id` | one ingest run's counters/status |
+| GET | `/v1/members/:mbr_id` | golden member + provenance + claims + outcomes + audit |
+| GET | `/v1/members` | search/filter: `care_manager`, `gap`, `consent`, `q` (name), `suppressed`, `worklist_eligible`, `after`, `limit` |
+| GET | `/v1/worklist?care_manager=...` | prioritised worklist for one care manager |
+| GET | `/v1/care-managers` | per-manager member/eligible/suppressed counts |
+| POST | `/v1/outcomes` (or `/v1/members/:mbr_id/outcomes`) | persist an outreach outcome locally; `409 MEMBER_SUPPRESSED` for revoked/deceased members |
+| GET | `/v1/admin` | minimal HTML admin view (runs + counts, no member identifiers) |
+| GET | `/v1/admin/status` | same data as JSON |
+| GET | `/metrics` | Prometheus metrics |
 
-### Start an ingest run
+Responses use `{"success":true,"data":...}` / `{"success":false,"error":{...}}`.
+List endpoints use keyset pagination (`next_after`).
 
-`POST /ingest/runs` requires an `Idempotency-Key` header. The key is claimed
-in the same transaction that creates the run. Replaying the same key with the
-same body returns the same run (and its current status) without re-executing;
-the same key with a different body returns `409 IDEMPOTENCY_CONFLICT`.
+### Worklist priority
 
-```bash
-curl -sS -X POST http://localhost:8080/ingest/runs \
-  -H 'Content-Type: application/json' \
-  -H "Idempotency-Key: alpha-v1-$(date +%s)" \
-  -d '{
-    "source": "alpha",
-    "schema_version": "v1",
-    "mode": "http",
-    "location": "http://localhost:8090/export/alpha/v1"
-  }'
-```
+`priority_score = risk_score + 0.5 * open_gap_count + 0.25 * staleness`
 
-Body fields: `source`, `schema_version` (`v1` or `v2`, default `v1`), `mode`
-(`http` or `file`), `location` (URL for `http`; local path for `file`, e.g.
-`fixtures/alpha_v2.json`). Runs execute synchronously and return `201` on
-creation (`200` on replay). If a page fails, the run is stored as `FAILED`
-with `cursor` at the last committed page and `last_error` set; the response
-still returns the run state.
+where `staleness = 1` for never-contacted members and otherwise
+`min(days_since_last_contact / 90, 1)` measured against the snapshot date.
+Worklist members are non-suppressed members with at least one open gap, sorted
+by `priority_score DESC, risk_score DESC, mbr_id ASC`. Each item carries a
+human-readable `priority_reason`.
 
-### Inspect or resume a run
+## Merge rules
 
-```bash
-curl -sS http://localhost:8080/ingest/runs/<run-id>
-curl -sS -X POST http://localhost:8080/ingest/runs/<run-id>/resume
-```
+- **Identity:** `(tenant, mbr_id)`. No dedupe on name or phone.
+- **Field-level event time:** each field takes the non-empty value with the
+  newest event time (snapshot `last_contact_at`, falling back to snapshot date).
+  Arrival order never decides.
+- **Tie-break:** equal event times break by source priority
+  (`outreach_outcome` 30 > `members_api` 20 > `claims_api` 10), then higher raw
+  record id. Deterministic and documented.
+- **Empty never overwrites:** blank/missing values are skipped.
+- **Consent / deceased:** any `outreach_consent=revoked` or populated
+  `deceased_date` carries through and suppresses the member regardless of
+  recency; `unknown` is not an opt-out. Suppressed members are excluded from
+  worklists and rejected by the outcomes endpoint.
+- **Claims:** never touch demographics. A claim closes a snapshot gap only when
+  the member had that gap in the snapshot, the code is a tracked measure
+  (`CBP`, `GSD`), and `service_date` falls in measure year 2026. `FLU` and
+  `A1C-LAB` are informational. `open_gaps` is normalized to a sorted set.
+- **Outreach outcomes:** persisted locally (the export does not implement
+  `POST /v1/outcomes`); the newest contact event across snapshot and outcomes
+  wins `last_contact_at` / `last_contact_outcome`, so logging an outcome lowers
+  staleness and re-ranks the worklist.
+- **Audit:** `member_field_provenance` holds the current decision per field;
+  `member_merge_audit` is an append-only trail of changed field values and
+  reasons; the member detail endpoint exposes both plus claims and outcomes.
+- **Rejects / dead letters:** malformed rows and claims for unknown members are
+  written to `member_ingest_rejections` with reason and row index, counted as
+  `records_rejected`, and never abort a batch.
 
-`resume` continues a `PENDING`, `RUNNING` or `FAILED` run from its stored
-cursor; completed pages are never reprocessed and replayed pages are no-ops.
-It returns `200` with the run state (a completed run is returned unchanged).
+## Data issues found and handled
 
-### Golden records
+| Issue in exports | Handling |
+|---|---|
+| `open_gaps` order differs (`["CBP","GSD"]` vs `["GSD","CBP"]`) | normalized to a deduplicated sorted set |
+| 12 members have null `last_contact_at` / `last_contact_outcome` | allowed; treated as never contacted (max staleness) |
+| 2 phones are `N/A`; repeated placeholder phones and duplicate names | kept as source data; identity is `mbr_id`, never name/phone |
+| 3 deceased members all have `outreach_consent=granted` | deceased override suppresses them independently of consent |
+| revoked consent (13) | suppresses regardless of newer granted rows |
+| claims dated after the 2026-12-23 snapshot (`received_date` 12-25..29) | incremental: applied to gaps if service date is in measure year |
+| `FLU` / `A1C-LAB` claims (`informational`) | recorded for audit, never close a gap |
+| one member has two claims; one still leaves `CBP` open | all claims recorded; only matching snapshot gaps close |
+| page 5 has 12 rows vs 25 elsewhere | size-agnostic ingestion; `total_pages` not trusted for loop control |
 
-```bash
-curl -sS 'http://localhost:8080/golden?limit=50&after=0'   # keyset pagination
-curl -sS http://localhost:8080/golden/<record-id>           # fields, provenance, conflicts
-curl -sS -X POST http://localhost:8080/golden/remerge       # rebuild all from raw layer
-```
+Totals after clean seed: 112 golden members, 93 worklist-eligible, 16 suppressed
+(13 revoked + 3 deceased), 112 raw member rows, 8 claims, 0 rejected.
 
-Golden record IDs are opaque UUIDs; record keys and field values never appear
-in URLs. Provenance lists which source supplied each field; conflicts list
-disagreeing values, the winner and why (source priority, then recency, then
-raw row id). Empty or missing field values never overwrite another source's
-value.
+## Assumptions
 
-### Ops
+- Tenant `sierra-vista` is pre-created by migration; tenant scope is applied to
+  every query. `X-Tenant`/`?tenant=` selects a tenant, defaulting to
+  `sierra-vista`.
+- Freshness lag is the source sync/export interval (assumed 5–15 minutes) plus
+  request commit time, not live events; the service reflects the latest export
+  plus any claims/outcomes ingested since.
+- Measure year is 2026 and tracked gap measures are `CBP` and `GSD`; other
+  codes are carried in `open_gaps` but only these can be closed by claims.
+- Event time for a member row is `last_contact_at` when present, otherwise the
+  page `snapshot_date`.
+- A member is worklist-eligible only if not suppressed and at least one open
+  gap remains after claims.
+- Outreach outcomes for suppressed members are rejected (`409`) rather than
+  stored.
+- No PHI in logs, URLs, metrics labels or the admin view: request logs carry
+  route template, status, timing, request/trace IDs; no names, phones, member
+  IDs or bodies.
 
-```bash
-curl -sS http://localhost:8080/health     # includes Postgres readiness
-curl -sS http://localhost:8080/metrics    # Prometheus text format
-```
+## What I cut / deliberately left out
 
-## Database and migrations
+- No worklist HTML UI (brief says not needed); admin view is counts + runs only.
+- No Kafka/queue infrastructure in this stage; ingest is synchronous per
+  uploaded file with transactional retry-safe semantics (scaling design is in
+  the architecture note).
+- No auth/SSO on the reviewer endpoints; tenant scoping exists but caller
+  authentication is out of scope for the seeded demo.
+- No Kubernetes manifest.
+- No fuzzy/typo-tolerant search; `q` does simple case-insensitive name match
+  (`ILIKE`). No full-text search on 5M rows yet.
+- No live polling of the source API (auth token/URL are placeholders; files are
+  uploaded).
 
-Migrations live in `migrations/` (goose format) and are embedded into the
-binary; the API applies them on every boot. Tables:
+## Observability and operations
 
-- `idempotency_keys` — idempotency key scope, request hash, saved response
-- `ingest_runs` — one row per run: source, schema version, mode, cursor, status, counters
-- `raw_records` — append-only landing layer; unique on `(source, source_record_key, content_hash)`
-- `ingest_rejections` — rows that could not be mapped, stored once per `(run, page, row)`
-- `golden_records` — one merged record per `record_key`, versioned
-- `field_provenance` — source raw row behind each golden field
-- `merge_conflicts` — disagreeing candidate values and the winning source
-
-Manual goose targets (host, using the compose Postgres port): `make migrate-up`,
-`make migrate-down`, `make migrate-status`, `make migrate-new name=...`.
+- Structured zap JSON logs (PHI-safe), request ID and W3C trace propagation
+  (`traceparent`, `X-Trace-ID`), OTel spans per handler/service/db step,
+  Prometheus `/metrics` with HTTP, ingest, idempotency and rejection counters.
+- `GET /health` and `GET /ready`; graceful shutdown via signal handling with a
+  configurable timeout.
+- Render config: single Docker web service + managed Postgres, migrations
+  applied at boot.
 
 ## Tests
 
 ```bash
-make test              # unit tests only; Postgres tests skip without TEST_DATABASE_URL
-make test-integration  # creates app_test in the compose Postgres and runs everything against it
+go test ./...                          # unit tests (merge rules, plus existing helper/config tests)
+go vet ./...
 ```
 
-Integration tests need a scratch Postgres database because they migrate and
-truncate tables, so `TEST_DATABASE_URL` defaults to the separate `app_test`
-database (override it with any Postgres DSN). They cover idempotent replay,
-merge/provenance/conflicts, resume-after-failure without duplicates, and
-v1+v2 coexistence.
+`internal/aco/merge_test.go` covers: newest-event-time per field independent of
+arrival order; empty never overwrites; tie-break by source priority then record
+id; revoked consent and deceased override (including `unknown` not opt-out);
+claims closing only matching snapshot gaps in the measure year and never
+touching demographics; worklist eligibility and staleness ranking; newest
+outreach outcome replacing snapshot contact.
 
-## Observability
+Manual verification with the stage files confirmed: 5 pages + claims ingest,
+exact replay returns `replayed: true` and unchanged counts, headerless replay
+lands 0 rows/changes 0 golden records, suppressed members never appear in a
+worklist, claim members show closed gaps, outcomes update contact + priority
+and are rejected for suppressed/unknown members, admin HTML/JSON render, and
+`/metrics` populates.
 
-### Structured logging
+## Architecture note: scaling to 5M records per tenant (≤300 words)
 
-zap JSON logs to stdout (`LOG_FORMAT=json`; `console` for local dev). Each
-request log line carries `method`, `route` (route template, never the raw
-path), `status`, `duration`, `request_id` and `trace_id`. Panic and error logs
-include `request_id` and `trace_id` too. Ingest logs carry counts and IDs only,
-with `trace_id` attached via `logger.*Ctx`.
+At 5M members/tenant the single transactional ingest API becomes an async
+pipeline. Uploads/stream chunks land in object storage and enqueue a job per
+batch (SQS/Kafka) keyed by `(tenant, mbr_id)` so one member's events are
+ordered; workers merge idempotently using the existing content hash /
+idempotency key, so duplicate or redelivered messages are no-ops (dedupe table
+or consumer offsets plus natural key). Postgres stays the golden store: a
+partitioned, index-only lookup (`tenant_id, mbr_id`) and a partitioned worklist
+index (`tenant_id, care_manager, eligible, priority_score DESC`) keep p95
+lookups under 200ms; raw payloads move to cheaper object storage and only
+hot aggregates stay relational.
 
-Every response includes `X-Request-ID` (echoes the incoming header or a new
-UUID) and `X-Trace-ID` (32-hex trace ID) when tracing is enabled.
+Backpressure is bounded queues plus worker-pool concurrency; when consumer lag
+or DB write latency crosses thresholds, workers slow fetches and the producer
+returns 429/`Retry-After` instead of unbounded memory growth. Poison records
+(invalid JSON, missing ids, claims for unknown members) are retried a capped
+number of times with backoff, then quarantined in a dead-letter table with
+reason and payload hash; they never block a partition. Replays from the DLQ go
+through the same idempotent path. Graceful shutdown stops fetching new
+messages, finishes or checkpoints in-flight batches, commits/rolls back
+transactions cleanly, and drains the consumer before exit; Kubernetes
+termination grace matches the max batch time.
 
-### Prometheus metrics
+The trade-off: Postgres gives transactional golden + provenance + audit
+consistency and immediate read-after-commit, but one instance struggles with
+5M-row history growth, heavy concurrent write amplification from replaying all
+raw rows per change, and weak full-text search/analytics. At that scale expect
+to shard by tenant, cache hot lookups in Redis, and stream change events to a
+search/OLAP store; relational ACID is traded for eventual consistency there.
 
-`GET /metrics` serves the process registry: Go runtime (`go_*`) and process
-(`process_*`) collectors, plus:
+## AI-usage note (≤150 words)
 
-| Metric | Type | Labels |
-| --- | --- | --- |
-| `app_http_requests_total` | counter | `method`, `route`, `status` |
-| `app_http_request_duration_seconds` | histogram | `method`, `route` |
-| `app_http_requests_in_flight` | gauge | — |
-| `app_ingest_runs_total` | counter | `outcome` (`completed`, `failed`) |
-| `app_ingest_run_duration_seconds` | histogram | — |
-| `app_ingest_pages_fetched_total` | counter | — |
-| `app_ingest_records_landed_total` | counter | — |
-| `app_ingest_records_rejected_total` | counter | — |
-| `app_source_fetch_attempts_total` | counter | `outcome` (`success`, `retry`, `error`) |
-| `app_source_fetch_duration_seconds` | histogram | — |
-| `app_idempotency_outcomes_total` | counter | `outcome` (`new`, `replayed`, `conflict`) |
-
-### Tracing (OpenTelemetry, OTLP/HTTP)
-
-- Each HTTP request becomes a server span (`<METHOD> <route>`) with method,
-  route and status code attributes; panics and 5xx responses mark the span as
-  an error.
-- Handler, service and repository layers are instrumented as nested child
-  spans, e.g. `GET /golden/:id` → `golden.Handler.GetRecord` →
-  `golden.Service.Get` → `golden.Repo.GetRecord` / `GetProvenance` /
-  `GetConflicts`, or `POST /ingest/runs` → `ingest.Handler.CreateRun` →
-  `ingest.Service.CreateRun` → `idempotency.Service.Claim` /
-  `ingest.Repo.CreateRun` / `ingest.Service.execute` →
-  `ingest.Service.processPage` → `ingest.Repo.*` and `source.fetch`. Database
-  spans carry `db.system`, `db.operation.name` and `db.collection.name`.
-  Use `tracing.Start(ctx, "layer.Operation")` to instrument new code.
-- Each source page fetch attempt becomes a client span `source.fetch` with the
-  HTTP status attribute, and W3C `traceparent` is injected into the outbound
-  request. Incoming `traceparent` headers are continued, so traces join up
-  across services.
-- Export is optional: set `OTEL_EXPORTER_OTLP_ENDPOINT` (collector base URL;
-  `/v1/traces` is appended when the path is empty) or
-  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`. Spans are batched and flushed on
-  graceful shutdown (compose uses the bundled `jaeger` service, UI at
-  http://localhost:16686). Without an endpoint (or with
-  `OTEL_SDK_DISABLED=true`) nothing leaves the process.
-- `OTEL_SERVICE_NAME`, `OTEL_TRACES_SAMPLER_ARG` (0..1, parent-based),
-  `OTEL_EXPORTER_OTLP_HEADERS` and the other standard OTLP HTTP exporter
-  variables are honoured.
-
-### Data rules
-
-- Request logs never include paths, query strings, bodies or headers.
-- Error strings from the source client never embed response bodies.
-- Never log record payloads or field values. `ingest_rejections` stores the
-  raw payload of unmappable rows in Postgres; treat it as sensitive.
-
-## Deployment
-
-Single container + Postgres. The image builds `api` and `fake-source`; the
-default command is `/app/api`. Set `DATABASE_URL` (or the `DB_*` variables),
-`DB_SSLMODE=require` for managed Postgres, and expose the port from `PORT`.
-Migrations run on boot. `GET /health` is a readiness check (503 when Postgres
-is unreachable).
+Used OpenCode (AI assistant) during Stage 2 to help translate the kickoff
+decisions into Go code, review the SQL schema, draft merge unit tests, and
+polish this README. I inspected all source exports, verified counts and rules
+with live requests (idempotent replays, suppression, claims, worklists,
+outcomes), and reviewed the final code and write-up myself.
