@@ -1,0 +1,367 @@
+package aco
+
+import (
+	"errors"
+	"html/template"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/RajVerma97/golang-boilerplate/internal/httpx"
+	"github.com/RajVerma97/golang-boilerplate/internal/tracing"
+	"github.com/gin-gonic/gin"
+)
+
+const (
+	defaultLimit = 50
+	maxLimit     = 200
+)
+
+// Handler exposes the tenant-scoped ACO API. Tenant is selected with the
+// X-Tenant header or ?tenant= query parameter and defaults to the seeded
+// sierra-vista tenant.
+type Handler struct {
+	service *Service
+}
+
+func NewHandler(service *Service) *Handler {
+	return &Handler{service: service}
+}
+
+func tenantFrom(c *gin.Context) string {
+	if t := strings.TrimSpace(c.GetHeader("X-Tenant")); t != "" {
+		return t
+	}
+	if t := strings.TrimSpace(c.Query("tenant")); t != "" {
+		return t
+	}
+	return DefaultTenant
+}
+
+// IngestMembers ingests one members export page (JSON body).
+func (h *Handler) IngestMembers(c *gin.Context) { h.ingest(c, DatasetMembers) }
+
+// IngestClaims ingests the recent claims export (JSON body).
+func (h *Handler) IngestClaims(c *gin.Context) { h.ingest(c, DatasetClaims) }
+
+func (h *Handler) ingest(c *gin.Context, dataset string) {
+	ctx, span := tracing.Start(c.Request.Context(), "aco.Handler.Ingest")
+	defer span.End()
+	c.Request = c.Request.WithContext(ctx)
+
+	body, err := c.GetRawData()
+	if err != nil {
+		httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "unable to read request body")
+		return
+	}
+	key := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if len(key) > 200 {
+		httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "Idempotency-Key is too long")
+		return
+	}
+	resp, replayed, err := h.service.Ingest(ctx, IngestInput{
+		TenantSlug:     tenantFrom(c),
+		Dataset:        dataset,
+		IdempotencyKey: key,
+		Body:           body,
+	})
+	if err != nil {
+		httpx.FailureResponse(c, err)
+		return
+	}
+	status := http.StatusCreated
+	if replayed {
+		status = http.StatusOK
+	}
+	httpx.SuccessResponse(c, status, resp)
+}
+
+func (h *Handler) GetMember(c *gin.Context) {
+	ctx, span := tracing.Start(c.Request.Context(), "aco.Handler.GetMember")
+	defer span.End()
+	c.Request = c.Request.WithContext(ctx)
+
+	mbrID := strings.TrimSpace(c.Param("mbr_id"))
+	if mbrID == "" {
+		httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "member id is required")
+		return
+	}
+	resp, err := h.service.GetMember(ctx, tenantFrom(c), mbrID)
+	if err != nil {
+		httpx.FailureResponse(c, err)
+		return
+	}
+	httpx.SuccessResponse(c, http.StatusOK, resp)
+}
+
+func (h *Handler) ListMembers(c *gin.Context) {
+	ctx, span := tracing.Start(c.Request.Context(), "aco.Handler.ListMembers")
+	defer span.End()
+	c.Request = c.Request.WithContext(ctx)
+
+	f := ListFilter{
+		Tenant:      tenantFrom(c),
+		CareManager: strings.TrimSpace(c.Query("care_manager")),
+		Gap:         strings.TrimSpace(c.Query("gap")),
+		Consent:     strings.TrimSpace(c.Query("consent")),
+		Q:           strings.TrimSpace(c.Query("q")),
+	}
+	if raw := c.Query("after"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "after must be a non-negative integer")
+			return
+		}
+		f.After = v
+	}
+	if raw := c.Query("suppressed"); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "suppressed must be true or false")
+			return
+		}
+		f.Suppressed = &v
+	}
+	if raw := c.Query("worklist_eligible"); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "worklist_eligible must be true or false")
+			return
+		}
+		f.Eligible = &v
+	}
+	if f.Consent != "" {
+		f.Consent = strings.ToLower(f.Consent)
+		switch f.Consent {
+		case "granted", "revoked", "unknown":
+		default:
+			httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "consent must be granted, revoked or unknown")
+			return
+		}
+	}
+	if f.Gap != "" {
+		f.Gap = strings.ToUpper(f.Gap)
+		if !validGapCode(f.Gap) {
+			httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "gap must be an alphanumeric measure code")
+			return
+		}
+	}
+	limit, ok := parseLimit(c, defaultLimit)
+	if !ok {
+		return
+	}
+	f.Limit = limit
+
+	resp, err := h.service.ListMembers(ctx, f)
+	if err != nil {
+		httpx.FailureResponse(c, err)
+		return
+	}
+	httpx.SuccessResponse(c, http.StatusOK, resp)
+}
+
+func validGapCode(s string) bool {
+	if len(s) == 0 || len(s) > 16 {
+		return false
+	}
+	for _, r := range s {
+		if (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseLimit(c *gin.Context, def int) (int, bool) {
+	raw := c.Query("limit")
+	if raw == "" {
+		return def, true
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 1 || v > maxLimit {
+		httpx.WriteError(c, http.StatusBadRequest, "BAD_REQUEST", "limit must be between 1 and 200")
+		return 0, false
+	}
+	return v, true
+}
+
+func (h *Handler) Worklist(c *gin.Context) {
+	ctx, span := tracing.Start(c.Request.Context(), "aco.Handler.Worklist")
+	defer span.End()
+	c.Request = c.Request.WithContext(ctx)
+
+	limit, ok := parseLimit(c, defaultLimit)
+	if !ok {
+		return
+	}
+	resp, err := h.service.Worklist(ctx, tenantFrom(c), c.Query("care_manager"), limit)
+	if err != nil {
+		httpx.FailureResponse(c, err)
+		return
+	}
+	httpx.SuccessResponse(c, http.StatusOK, resp)
+}
+
+func (h *Handler) CareManagers(c *gin.Context) {
+	ctx, span := tracing.Start(c.Request.Context(), "aco.Handler.CareManagers")
+	defer span.End()
+	c.Request = c.Request.WithContext(ctx)
+
+	items, err := h.service.CareManagers(ctx, tenantFrom(c))
+	if err != nil {
+		httpx.FailureResponse(c, err)
+		return
+	}
+	httpx.SuccessResponse(c, http.StatusOK, gin.H{"items": items})
+}
+
+func (h *Handler) GetRun(c *gin.Context) {
+	ctx, span := tracing.Start(c.Request.Context(), "aco.Handler.GetRun")
+	defer span.End()
+	c.Request = c.Request.WithContext(ctx)
+
+	resp, err := h.service.GetRun(ctx, tenantFrom(c), strings.TrimSpace(c.Param("id")))
+	if err != nil {
+		httpx.FailureResponse(c, err)
+		return
+	}
+	httpx.SuccessResponse(c, http.StatusOK, resp)
+}
+
+func (h *Handler) AdminStatus(c *gin.Context) {
+	ctx, span := tracing.Start(c.Request.Context(), "aco.Handler.AdminStatus")
+	defer span.End()
+	c.Request = c.Request.WithContext(ctx)
+
+	resp, err := h.service.AdminStatus(ctx, tenantFrom(c))
+	if err != nil {
+		httpx.FailureResponse(c, err)
+		return
+	}
+	httpx.SuccessResponse(c, http.StatusOK, resp)
+}
+
+var adminTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
+	"ts": func(t time.Time) string {
+		if t.IsZero() {
+			return "-"
+		}
+		return t.UTC().Format("2006-01-02 15:04:05 UTC")
+	},
+	"tsp": func(t *time.Time) string {
+		if t == nil {
+			return "-"
+		}
+		return t.UTC().Format("2006-01-02 15:04:05 UTC")
+	},
+}).Parse(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ingest admin · {{.Tenant}}</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 2rem; color: #1b1f24; }
+  h1 { font-size: 1.35rem; margin: 0 0 .25rem; }
+  p.sub { color: #57606a; margin: 0 0 1.5rem; }
+  .cards { display: flex; flex-wrap: wrap; gap: .75rem; margin-bottom: 1.5rem; }
+  .card { border: 1px solid #d0d7de; border-radius: 8px; padding: .75rem 1rem; min-width: 130px; }
+  .card .n { font-size: 1.5rem; font-weight: 600; }
+  .card .l { color: #57606a; font-size: .8rem; text-transform: uppercase; letter-spacing: .03em; }
+  table { border-collapse: collapse; width: 100%; font-size: .88rem; }
+  th, td { border-bottom: 1px solid #d0d7de; padding: .5rem .6rem; text-align: left; white-space: nowrap; }
+  th { background: #f6f8fa; }
+  code { font-size: .82rem; }
+  .muted { color: #57606a; }
+</style>
+</head>
+<body>
+<h1>Ingest admin</h1>
+<p class="sub">Tenant <code>{{.Tenant}}</code> · counts and ingest run metadata only · no member identifiers shown</p>
+
+<div class="cards">
+  <div class="card"><div class="n">{{.Counts.GoldenMembers}}</div><div class="l">Golden members</div></div>
+  <div class="card"><div class="n">{{.Counts.WorklistEligible}}</div><div class="l">Worklist eligible</div></div>
+  <div class="card"><div class="n">{{.Counts.Suppressed}}</div><div class="l">Suppressed</div></div>
+  <div class="card"><div class="n">{{.Counts.RawMemberRecords}}</div><div class="l">Raw member rows</div></div>
+  <div class="card"><div class="n">{{.Counts.RawClaimRecords}}</div><div class="l">Raw claims</div></div>
+  <div class="card"><div class="n">{{.Counts.RejectedRecords}}</div><div class="l">Dead-lettered rows</div></div>
+  <div class="card"><div class="n">{{.Counts.MergeAuditRecords}}</div><div class="l">Merge audit rows</div></div>
+  <div class="card"><div class="n">{{.Counts.ImportRuns}}</div><div class="l">Import runs</div></div>
+</div>
+
+<h2 style="font-size:1.05rem">Ingest runs</h2>
+<table>
+<thead><tr><th>Run ID</th><th>Dataset</th><th>Status</th><th>Received</th><th>Landed</th><th>Duplicate</th><th>Rejected</th><th>Golden changed</th><th>Started</th><th>Completed</th></tr></thead>
+<tbody>
+{{range .Runs}}
+<tr>
+  <td><code>{{.ID}}</code></td>
+  <td>{{.Dataset}}</td>
+  <td>{{.Status}}</td>
+  <td>{{.RecordsReceived}}</td>
+  <td>{{.RecordsLanded}}</td>
+  <td>{{.RecordsDuplicate}}</td>
+  <td>{{.RecordsRejected}}</td>
+  <td>{{.GoldenChanged}}</td>
+  <td class="muted">{{ts .CreatedAt}}</td>
+  <td class="muted">{{tsp .CompletedAt}}</td>
+</tr>
+{{else}}
+<tr><td colspan="10" class="muted">No ingest runs yet.</td></tr>
+{{end}}
+</tbody>
+</table>
+
+<h2 style="font-size:1.05rem; margin-top:1.75rem">Care managers</h2>
+<table>
+<thead><tr><th>Care manager</th><th>Members</th><th>Worklist eligible</th><th>Suppressed</th></tr></thead>
+<tbody>
+{{range .CareManagers}}
+<tr><td>{{.CareManager}}</td><td>{{.Members}}</td><td>{{.WorklistEligible}}</td><td>{{.Suppressed}}</td></tr>
+{{else}}
+<tr><td colspan="4" class="muted">No care managers yet.</td></tr>
+{{end}}
+</tbody>
+</table>
+
+<p class="muted" style="margin-top:1.5rem">JSON: <a href="/v1/admin/status">/v1/admin/status</a> · Health: <a href="/health">/health</a> · Metrics: <a href="/metrics">/metrics</a></p>
+</body>
+</html>
+`))
+
+func (h *Handler) AdminView(c *gin.Context) {
+	ctx, span := tracing.Start(c.Request.Context(), "aco.Handler.AdminView")
+	defer span.End()
+	c.Request = c.Request.WithContext(ctx)
+
+	resp, err := h.service.AdminStatus(ctx, tenantFrom(c))
+	if err != nil {
+		var httpErr *httpx.Error
+		if errors.As(err, &httpErr) {
+			httpx.FailureResponse(c, err)
+			return
+		}
+		httpx.WriteError(c, http.StatusInternalServerError, "INTERNAL", "unable to load admin status")
+		return
+	}
+	c.Header("Content-Type", "text/html; charset=utf-8")
+	if err := adminTemplate.Execute(c.Writer, resp); err != nil {
+		if !c.Writer.Written() {
+			httpx.WriteError(c, http.StatusInternalServerError, "INTERNAL", "unable to render admin view")
+		}
+	}
+}
+
+// Ready is the readiness probe: it reports whether the service can reach its
+// database (and therefore can serve requests).
+func (h *Handler) Ready(c *gin.Context) {
+	ctx, span := tracing.Start(c.Request.Context(), "aco.Handler.Ready")
+	defer span.End()
+	if err := h.service.Ping(ctx); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unavailable", "postgres": "down"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ready", "postgres": "ok"})
+}

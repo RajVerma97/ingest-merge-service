@@ -1,23 +1,21 @@
 package bootstrap
 
 import (
-	"github.com/RajVerma97/golang-boilerplate/internal/golden"
-	"github.com/RajVerma97/golang-boilerplate/internal/ingest"
-	"github.com/RajVerma97/golang-boilerplate/internal/merge"
+	"github.com/RajVerma97/golang-boilerplate/internal/aco"
+	"github.com/RajVerma97/golang-boilerplate/internal/idempotency"
 )
 
 type Handlers struct {
-	Ingest *ingest.Handler
-	Golden *golden.Handler
+	ACO *aco.Handler
 }
 
 func (a *App) initHandlers() Handlers {
-	merger := merge.NewMerger(a.Config.Ingest.SourcePriority)
-	ingestService := ingest.NewService(a.DB, merger, a.Config.Ingest)
-	goldenService := golden.NewService(a.DB)
-
+	idem := idempotency.NewService()
+	acoService := aco.NewService(a.DB, idem, map[string]int{
+		aco.SourceMembers: 20,
+		aco.SourceClaims:  10,
+	})
 	return Handlers{
-		Ingest: ingest.NewHandler(ingestService),
-		Golden: golden.NewHandler(goldenService, ingestService),
+		ACO: aco.NewHandler(acoService),
 	}
 }
