@@ -366,6 +366,84 @@ func (h *Handler) AdminView(c *gin.Context) {
 	}
 }
 
+var homeTemplate = template.Must(template.New("home").Parse(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sierra Vista ACO — ingest-and-merge service</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 2rem auto; max-width: 760px; padding: 0 1.25rem; color: #1b1f24; line-height: 1.5; }
+  h1 { font-size: 1.45rem; margin-bottom: .25rem; }
+  p.sub { color: #57606a; margin-top: 0; }
+  h2 { font-size: 1rem; margin-top: 1.75rem; }
+  ul { padding-left: 1.2rem; }
+  li { margin: .3rem 0; }
+  code { background: #f6f8fa; padding: .1rem .3rem; border-radius: 4px; font-size: .88em; }
+  .pill { display: inline-block; background: #dafbe1; color: #116329; border-radius: 999px; padding: .1rem .6rem; font-size: .8rem; font-weight: 600; }
+  .muted { color: #57606a; font-size: .88rem; }
+</style>
+</head>
+<body>
+<h1>Sierra Vista ACO — ingest-and-merge service</h1>
+<p class="sub"><span class="pill">running</span> &nbsp;Tenant scope: <code>sierra-vista</code> (default, or send <code>X-Tenant</code>)</p>
+
+<h2>Reviewer entry points</h2>
+<ul>
+  <li><a href="/admin">Admin view (HTML)</a> — ingest run counters, golden counts, care-manager summary, dead-letter rows</li>
+  <li><a href="/v1/admin/status">Admin status (JSON)</a></li>
+  <li><a href="/health">Health</a> &nbsp;·&nbsp; <a href="/ready">Readiness</a> &nbsp;·&nbsp; <a href="/metrics">Prometheus metrics</a></li>
+</ul>
+
+<h2>Sample queries (seeded tenant)</h2>
+<ul>
+  <li><a href="/v1/members/SYN-M-885588">/v1/members/SYN-M-885588</a> — golden member + provenance + claims + outcomes + audit</li>
+  <li><a href="/v1/members?care_manager=Gomez%20L.">/v1/members?care_manager=Gomez L.</a> — search/filter</li>
+  <li><a href="/v1/worklist?care_manager=Gomez%20L.">/v1/worklist?care_manager=Gomez L.</a> — prioritised worklist</li>
+  <li><a href="/v1/care-managers">/v1/care-managers</a> — per-manager counts</li>
+</ul>
+
+<h2>Ingest</h2>
+<p class="muted"><code>POST /v1/ingest/members</code> and <code>POST /v1/ingest/claims</code> accept the export JSON with an optional <code>Idempotency-Key</code>. Re-uploads are no-ops. See the README for curl examples.</p>
+
+<p class="muted">Synthetic data only. PHI-shaped fields are never logged or placed in URLs. Free Render instance: first request after idle may take 30–60s.</p>
+</body>
+</html>
+`))
+
+// Home is a lightweight, DB-free service index for the base URL. Browsers get
+// a small HTML landing page; API clients (no text/html Accept) get JSON.
+func (h *Handler) Home(c *gin.Context) {
+	ctx, span := tracing.Start(c.Request.Context(), "aco.Handler.Home")
+	defer span.End()
+	c.Header("Cache-Control", "no-store")
+	if strings.Contains(c.GetHeader("Accept"), "text/html") {
+		c.Header("Content-Type", "text/html; charset=utf-8")
+		_ = homeTemplate.Execute(c.Writer, nil)
+		return
+	}
+	_ = ctx
+	c.JSON(http.StatusOK, gin.H{
+		"service": "sierra-vista-aco-ingest-merge",
+		"status":  "ok",
+		"tenant":  DefaultTenant,
+		"endpoints": gin.H{
+			"admin_html":     "/admin",
+			"admin_status":   "/v1/admin/status",
+			"health":         "/health",
+			"ready":          "/ready",
+			"metrics":        "/metrics",
+			"members":        "/v1/members",
+			"member_lookup":  "/v1/members/{mbr_id}",
+			"worklist":       "/v1/worklist?care_manager={name}",
+			"care_managers":  "/v1/care-managers",
+			"ingest_members": "POST /v1/ingest/members",
+			"ingest_claims":  "POST /v1/ingest/claims",
+			"outcomes":       "POST /v1/outcomes",
+		},
+	})
+}
+
 // Ready is the readiness probe: it reports whether the service can reach its
 // database (and therefore can serve requests).
 func (h *Handler) Ready(c *gin.Context) {

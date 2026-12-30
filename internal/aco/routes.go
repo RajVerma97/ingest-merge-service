@@ -19,5 +19,6 @@ func RegisterRoutes(router *gin.Engine, h *Handler) {
 	v1.GET("/admin/status", h.AdminStatus)
 	v1.GET("/admin", h.AdminView)
 	router.GET("/admin", h.AdminView)
+	router.GET("/", h.Home)
 	router.GET("/ready", h.Ready)
 }

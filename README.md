@@ -76,6 +76,7 @@ audit, counters and idempotency record commit together or not at all.
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/` | service index (HTML for browsers, JSON for API clients; no DB call) |
 | GET | `/health` | liveness + Postgres ping |
 | GET | `/ready` | readiness (DB reachable) |
 | POST | `/v1/ingest/members` | ingest one members page JSON |
