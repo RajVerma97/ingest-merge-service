@@ -326,6 +326,18 @@ var adminTemplate = template.Must(template.New("admin").Funcs(template.FuncMap{
 </tbody>
 </table>
 
+<h2 style="font-size:1.05rem; margin-top:1.75rem">Dead-lettered rows (recent)</h2>
+<table>
+<thead><tr><th>Run ID</th><th>Row index</th><th>Reason</th><th>Logged at</th></tr></thead>
+<tbody>
+{{range .Rejections}}
+<tr><td><code>{{.RunID}}</code></td><td>{{.RowIndex}}</td><td>{{.Reason}}</td><td class="muted">{{ts .CreatedAt}}</td></tr>
+{{else}}
+<tr><td colspan="4" class="muted">No rejected rows.</td></tr>
+{{end}}
+</tbody>
+</table>
+
 <p class="muted" style="margin-top:1.5rem">JSON: <a href="/v1/admin/status">/v1/admin/status</a> · Health: <a href="/health">/health</a> · Metrics: <a href="/metrics">/metrics</a></p>
 </body>
 </html>

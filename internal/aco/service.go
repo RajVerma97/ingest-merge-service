@@ -753,10 +753,14 @@ func writeAudit(ctx context.Context, tx pgx.Tx, tenantID int64, mbrID string, ol
 		source := SourceMembers
 		reason := "initial_load"
 		var eventTime *time.Time
-		if field == "open_gaps" || field == "worklist_eligible" || field == "priority_score" || field == "suppressed" || field == "suppression_reasons" {
+		derived := field == "open_gaps" || field == "worklist_eligible" || field == "priority_score" || field == "suppressed" || field == "suppression_reasons"
+		if derived {
+			source = "derived"
 			reason = "derived_after_merge"
-		}
-		if p, ok := next.Provenance[field]; ok {
+			if field == "open_gaps" {
+				reason = "snapshot_minus_qualifying_claims"
+			}
+		} else if p, ok := next.Provenance[field]; ok {
 			source = p.Source
 			if p.EventTime != nil {
 				eventTime = p.EventTime
@@ -764,8 +768,6 @@ func writeAudit(ctx context.Context, tx pgx.Tx, tenantID int64, mbrID string, ol
 			if old != nil {
 				reason = p.Reason
 			}
-		} else if field == "open_gaps" {
-			reason = "snapshot_minus_qualifying_claims"
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO member_merge_audit
 			(tenant_id, mbr_id, field, old_value, new_value, source, event_time, reason)
@@ -1087,8 +1089,7 @@ func (s *Service) LogOutcome(ctx context.Context, in logOutcomeInput) (outcomeRe
 	if resp.Duplicate {
 		return resp, false, nil
 	}
-	logger.InfoCtx(ctx, "outreach outcome logged",
-		zap.String("tenant", t.Slug), zap.String("outcome", outcome), zap.Bool("suppressed", false))
+	logger.InfoCtx(ctx, "outreach outcome logged", zap.String("tenant", t.Slug))
 	return resp, false, nil
 }
 
@@ -1311,7 +1312,26 @@ func (s *Service) AdminStatus(ctx context.Context, tenantSlug string) (adminStat
 		return out, err
 	}
 	out.CareManagers, err = s.CareManagers(ctx, t.Slug)
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	rejRows, err := s.db.Query(ctx, `SELECT r.id, run.public_id::text, r.row_index, r.reason, r.created_at
+		FROM member_ingest_rejections r
+		JOIN member_import_runs run ON run.id = r.run_id
+		WHERE r.tenant_id = $1 ORDER BY r.id DESC LIMIT 50`, t.ID)
+	if err != nil {
+		return out, fmt.Errorf("load rejections: %w", err)
+	}
+	defer rejRows.Close()
+	out.Rejections = []rejectionResponse{}
+	for rejRows.Next() {
+		var r rejectionResponse
+		if err := rejRows.Scan(&r.ID, &r.RunID, &r.RowIndex, &r.Reason, &r.CreatedAt); err != nil {
+			return out, err
+		}
+		out.Rejections = append(out.Rejections, r)
+	}
+	return out, rejRows.Err()
 }
 
 // Ping verifies database connectivity for the readiness probe.

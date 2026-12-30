@@ -86,8 +86,8 @@ audit, counters and idempotency record commit together or not at all.
 | GET | `/v1/worklist?care_manager=...` | prioritised worklist for one care manager |
 | GET | `/v1/care-managers` | per-manager member/eligible/suppressed counts |
 | POST | `/v1/outcomes` (or `/v1/members/:mbr_id/outcomes`) | persist an outreach outcome locally; `409 MEMBER_SUPPRESSED` for revoked/deceased members |
-| GET | `/v1/admin` | minimal HTML admin view (runs + counts, no member identifiers) |
-| GET | `/v1/admin/status` | same data as JSON |
+| GET | `/v1/admin` | minimal HTML admin view (counts, ingest runs, care-manager summary, dead-lettered rows; no member identifiers or raw payloads) |
+| GET | `/v1/admin/status` | same data as JSON, including recent dead-letter reasons (`rejections`) |
 | GET | `/metrics` | Prometheus metrics |
 
 Responses use `{"success":true,"data":...}` / `{"success":false,"error":{...}}`.
@@ -125,12 +125,20 @@ human-readable `priority_reason`.
   `POST /v1/outcomes`); the newest contact event across snapshot and outcomes
   wins `last_contact_at` / `last_contact_outcome`, so logging an outcome lowers
   staleness and re-ranks the worklist.
-- **Audit:** `member_field_provenance` holds the current decision per field;
-  `member_merge_audit` is an append-only trail of changed field values and
-  reasons; the member detail endpoint exposes both plus claims and outcomes.
-- **Rejects / dead letters:** malformed rows and claims for unknown members are
-  written to `member_ingest_rejections` with reason and row index, counted as
-  `records_rejected`, and never abort a batch.
+- **Audit:** `member_field_provenance` holds the current decision per field
+  (source, event time, reason); `member_merge_audit` is an append-only trail of
+  every changed golden field value with old/new value, source, event time and
+  reason (derived fields such as `open_gaps`, `priority_score` and
+  `worklist_eligible` are marked source `derived`, with `open_gaps` reason
+  `snapshot_minus_qualifying_claims`). The member detail endpoint exposes both
+  plus claims, outcomes and the latest 50 audit entries.
+- **Rejects / dead letters:** malformed rows, invalid fields/consent/timestamps
+  and claims for unknown members are written to `member_ingest_rejections` with
+  reason, row index and raw payload (DB only, never logged or exposed via API),
+  counted as `records_rejected`, and never abort a batch. Good rows in the same
+  batch still land. `GET /v1/admin/status` lists recent rejection reasons via
+  `rejections` (run id, row index, reason, timestamp; no payload) and the `/admin`
+  HTML view renders them.
 
 ## Data issues found and handled
 

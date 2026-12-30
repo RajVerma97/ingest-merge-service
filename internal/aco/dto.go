@@ -240,9 +240,18 @@ type countsResponse struct {
 	ImportRuns        int `json:"import_runs"`
 }
 
+type rejectionResponse struct {
+	ID        int64     `json:"id"`
+	RunID     string    `json:"run_id"`
+	RowIndex  int       `json:"row_index"`
+	Reason    string    `json:"reason"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 type adminStatusResponse struct {
 	Tenant       string               `json:"tenant"`
 	Counts       countsResponse       `json:"counts"`
 	Runs         []runResponse        `json:"runs"`
 	CareManagers []careManagerSummary `json:"care_managers"`
+	Rejections   []rejectionResponse  `json:"rejections,omitempty"`
 }
