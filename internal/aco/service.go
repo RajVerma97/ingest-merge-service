@@ -30,7 +30,7 @@ type Service struct {
 
 func NewService(pool *pgxpool.Pool, idem *idempotency.Service, priorities map[string]int) *Service {
 	if len(priorities) == 0 {
-		priorities = map[string]int{SourceMembers: 20, SourceClaims: 10}
+		priorities = map[string]int{SourceMembersV2: 25, SourceMembers: 20, SourceClaims: 10}
 	}
 	return &Service{db: pool, idem: idem, priorities: priorities}
 }
@@ -44,8 +44,37 @@ type tenant struct {
 type IngestInput struct {
 	TenantSlug     string
 	Dataset        string
+	SchemaVersion  string // "", "auto", "v1" or "v2" (members only)
 	IdempotencyKey string
 	Body           []byte
+}
+
+// resolveSchemaVersion detects the members export version from the payload
+// shape (v1 has data[], v2 has members[] + schema_version "2.x") and applies an
+// optional explicit switch. A forced version that contradicts the payload is
+// rejected instead of guessing.
+func resolveSchemaVersion(body any, forced string) (string, error) {
+	detected := SchemaV1
+	if m, ok := body.(map[string]any); ok {
+		if _, has := m["members"]; has {
+			detected = SchemaV2
+		}
+		if sv, ok := m["schema_version"].(string); ok && strings.HasPrefix(strings.TrimSpace(sv), "2") {
+			detected = SchemaV2
+		}
+	}
+	forced = strings.ToLower(strings.TrimSpace(forced))
+	switch forced {
+	case "", "auto":
+		return detected, nil
+	case SchemaV1, SchemaV2:
+		if forced != detected {
+			return "", httpx.NewError(http.StatusBadRequest, "SCHEMA_VERSION_MISMATCH", "payload does not match requested schema version "+forced)
+		}
+		return detected, nil
+	default:
+		return "", httpx.NewError(http.StatusBadRequest, "BAD_REQUEST", "schema_version must be v1, v2 or auto")
+	}
 }
 
 func (s *Service) resolveTenant(ctx context.Context, q interface {
@@ -96,6 +125,15 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (runResponse, bool
 	}
 	fingerprintPayload := map[string]any{"tenant": t.Slug, "dataset": in.Dataset, "payload": bodyAny}
 
+	schemaVersion := SchemaV1
+	if in.Dataset == DatasetMembers {
+		sv, err := resolveSchemaVersion(bodyAny, in.SchemaVersion)
+		if err != nil {
+			return runResponse{}, false, err
+		}
+		schemaVersion = sv
+	}
+
 	if in.IdempotencyKey != "" {
 		saved, isNew, err := s.idem.Claim(ctx, tx, "ingest:"+t.Slug+":"+in.Dataset, in.IdempotencyKey, fingerprintPayload)
 		if err != nil {
@@ -119,6 +157,9 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (runResponse, bool
 	}
 
 	source := SourceMembers
+	if schemaVersion == SchemaV2 {
+		source = SourceMembersV2
+	}
 	if in.Dataset == DatasetClaims {
 		source = SourceClaims
 	}
@@ -126,22 +167,29 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (runResponse, bool
 	var runID int64
 	var runPublicID string
 	var createdAt time.Time
-	err = tx.QueryRow(ctx, `INSERT INTO member_import_runs (tenant_id, dataset, source, status)
-		VALUES ($1, $2, $3, 'RUNNING') RETURNING id, public_id::text, created_at`,
-		t.ID, in.Dataset, source).Scan(&runID, &runPublicID, &createdAt)
+	err = tx.QueryRow(ctx, `INSERT INTO member_import_runs (tenant_id, dataset, source, schema_version, status)
+		VALUES ($1, $2, $3, $4, 'RUNNING') RETURNING id, public_id::text, created_at`,
+		t.ID, in.Dataset, source, schemaVersion).Scan(&runID, &runPublicID, &createdAt)
 	if err != nil {
 		return runResponse{}, false, fmt.Errorf("create import run: %w", err)
 	}
 
 	resp := runResponse{
 		ID: runPublicID, Tenant: t.Slug, Dataset: in.Dataset, Source: source,
-		Status: StatusCompleted, CreatedAt: createdAt,
+		SchemaVersion: schemaVersion,
+		Status:        StatusCompleted, CreatedAt: createdAt,
 	}
 
 	var affected []string
 	if in.Dataset == DatasetMembers {
-		if err := s.ingestMembers(ctx, tx, t.ID, runID, in.Body, &resp, &affected); err != nil {
-			return runResponse{}, false, err
+		if schemaVersion == SchemaV2 {
+			if err := s.ingestMembersV2(ctx, tx, t.ID, runID, in.Body, &resp, &affected); err != nil {
+				return runResponse{}, false, err
+			}
+		} else {
+			if err := s.ingestMembersV1(ctx, tx, t.ID, runID, in.Body, &resp, &affected); err != nil {
+				return runResponse{}, false, err
+			}
 		}
 	} else {
 		if err := s.ingestClaims(ctx, tx, t.ID, runID, in.Body, &resp, &affected); err != nil {
@@ -192,6 +240,7 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (runResponse, bool
 	}
 	logger.InfoCtx(ctx, "ingest completed",
 		zap.String("tenant", t.Slug), zap.String("dataset", in.Dataset),
+		zap.String("schema_version", schemaVersion),
 		zap.String("run_id", runPublicID), zap.Int("received", resp.RecordsReceived),
 		zap.Int("landed", resp.RecordsLanded), zap.Int("duplicate", resp.RecordsDuplicate),
 		zap.Int("rejected", resp.RecordsRejected), zap.Int("golden_changed", resp.GoldenChanged),
@@ -199,7 +248,7 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (runResponse, bool
 	return resp, false, nil
 }
 
-func (s *Service) ingestMembers(ctx context.Context, tx pgx.Tx, tenantID, runID int64, body []byte, resp *runResponse, affected *[]string) error {
+func (s *Service) ingestMembersV1(ctx context.Context, tx pgx.Tx, tenantID, runID int64, body []byte, resp *runResponse, affected *[]string) error {
 	var page membersPage
 	if err := json.Unmarshal(body, &page); err != nil {
 		return httpx.NewError(http.StatusBadRequest, "BAD_REQUEST", "members payload must be an object with data[]")
@@ -252,8 +301,8 @@ func (s *Service) ingestMembers(ctx context.Context, tx pgx.Tx, tenantID, runID 
 
 		var rawID int64
 		err := tx.QueryRow(ctx, `INSERT INTO raw_member_records
-			(tenant_id, run_id, source, mbr_id, content_hash, payload, snapshot_date, event_time)
-			VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
+			(tenant_id, run_id, source, schema_version, mbr_id, content_hash, payload, snapshot_date, event_time, consent_event_time)
+			VALUES ($1, $2, $3, 'v1', $4, $5, $6::jsonb, $7, $8, $8)
 			ON CONFLICT (tenant_id, source, mbr_id, content_hash) DO NOTHING
 			RETURNING id`,
 			tenantID, runID, SourceMembers, row.MbrID, hash, string(normBytes), snapshotDate, nullableTime(eventTime)).
@@ -262,6 +311,66 @@ func (s *Service) ingestMembers(ctx context.Context, tx pgx.Tx, tenantID, runID 
 			resp.RecordsDuplicate++
 		} else if err != nil {
 			return fmt.Errorf("insert raw member row: %w", err)
+		} else {
+			resp.RecordsLanded++
+		}
+		if !seen[row.MbrID] {
+			seen[row.MbrID] = true
+			*affected = append(*affected, row.MbrID)
+		}
+	}
+	return nil
+}
+
+func (s *Service) ingestMembersV2(ctx context.Context, tx pgx.Tx, tenantID, runID int64, body []byte, resp *runResponse, affected *[]string) error {
+	var page membersPageV2
+	if err := json.Unmarshal(body, &page); err != nil {
+		return httpx.NewError(http.StatusBadRequest, "BAD_REQUEST", "members v2 payload must be an object with members[]")
+	}
+	if page.Members == nil {
+		return httpx.NewError(http.StatusBadRequest, "BAD_REQUEST", "members v2 payload must include members[]")
+	}
+	seen := map[string]bool{}
+	for idx, raw := range page.Members {
+		resp.RecordsReceived++
+		var src memberRowV2
+		if err := json.Unmarshal(raw, &src); err != nil {
+			if err := insertRejection(ctx, tx, runID, tenantID, idx, "invalid_json", raw); err != nil {
+				return err
+			}
+			resp.RecordsRejected++
+			continue
+		}
+		row, meta, reason := src.toCanonical()
+		if reason != "" {
+			if err := insertRejection(ctx, tx, runID, tenantID, idx, reason, raw); err != nil {
+				return err
+			}
+			resp.RecordsRejected++
+			continue
+		}
+		// Canonical payload + hash include the v2 consent timestamp so the same
+		// v2 row replayed is a duplicate, while a changed consent update lands.
+		canonBytes, _ := json.Marshal(row)
+		hashInput, _ := json.Marshal(struct {
+			SchemaVersion    string    `json:"schema_version"`
+			ConsentEventTime string    `json:"consent_event_time"`
+			Row              memberRow `json:"row"`
+		}{SchemaV2, meta.ConsentEventTime.UTC().Format(time.RFC3339Nano), row})
+		sum := sha256.Sum256(hashInput)
+		hash := hex.EncodeToString(sum[:])
+		var rawID int64
+		err := tx.QueryRow(ctx, `INSERT INTO raw_member_records
+			(tenant_id, run_id, source, schema_version, mbr_id, content_hash, payload, snapshot_date, event_time, consent_event_time)
+			VALUES ($1, $2, $3, 'v2', $4, $5, $6::jsonb, NULL, $7, $8)
+			ON CONFLICT (tenant_id, source, mbr_id, content_hash) DO NOTHING
+			RETURNING id`,
+			tenantID, runID, SourceMembersV2, row.MbrID, hash, string(canonBytes),
+			meta.RecordUpdatedAt.UTC(), meta.ConsentEventTime.UTC()).Scan(&rawID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			resp.RecordsDuplicate++
+		} else if err != nil {
+			return fmt.Errorf("insert raw member v2 row: %w", err)
 		} else {
 			resp.RecordsLanded++
 		}
@@ -388,7 +497,7 @@ func validateMemberRow(r *memberRow) string {
 	if strings.TrimSpace(r.MbrID) == "" {
 		return "missing_mbr_id"
 	}
-	r.MbrID = strings.TrimSpace(r.MbrID)
+	r.MbrID = NormalizeMemberID(r.MbrID)
 	r.OutreachConsent = strings.ToLower(strings.TrimSpace(r.OutreachConsent))
 	switch r.OutreachConsent {
 	case "granted", "revoked", "unknown":
@@ -418,6 +527,7 @@ func validateClaimRow(r *claimRow) string {
 	if strings.TrimSpace(r.MbrID) == "" {
 		return "missing_mbr_id"
 	}
+	r.MbrID = NormalizeMemberID(r.MbrID)
 	if strings.TrimSpace(r.Code) == "" {
 		return "missing_code"
 	}
@@ -452,7 +562,7 @@ func (s *Service) recomputeMember(ctx context.Context, tx pgx.Tx, tenantID int64
 		return false, fmt.Errorf("advisory lock: %w", err)
 	}
 
-	rows, err := tx.Query(ctx, `SELECT id, source, event_time, snapshot_date, payload
+	rows, err := tx.Query(ctx, `SELECT id, source, event_time, consent_event_time, snapshot_date, payload
 		FROM raw_member_records WHERE tenant_id = $1 AND mbr_id = $2 ORDER BY id`, tenantID, mbrID)
 	if err != nil {
 		return false, err
@@ -461,9 +571,10 @@ func (s *Service) recomputeMember(ctx context.Context, tx pgx.Tx, tenantID int64
 	for rows.Next() {
 		var rm rawMember
 		var eventTime *time.Time
+		var consentTime *time.Time
 		var snap *time.Time
 		var payload []byte
-		if err := rows.Scan(&rm.ID, &rm.Source, &eventTime, &snap, &payload); err != nil {
+		if err := rows.Scan(&rm.ID, &rm.Source, &eventTime, &consentTime, &snap, &payload); err != nil {
 			rows.Close()
 			return false, err
 		}
@@ -474,6 +585,7 @@ func (s *Service) recomputeMember(ctx context.Context, tx pgx.Tx, tenantID int64
 		if eventTime != nil {
 			rm.EventTime = *eventTime
 		}
+		rm.ConsentEventTime = consentTime
 		rm.SnapshotDate = snap
 		rawRows = append(rawRows, rm)
 	}
@@ -846,6 +958,7 @@ func (s *Service) GetMember(ctx context.Context, tenantSlug, mbrID string) (memb
 	ctx, span := tracing.Start(ctx, "aco.Service.GetMember")
 	defer span.End()
 
+	mbrID = NormalizeMemberID(mbrID)
 	t, err := s.resolveTenant(ctx, s.db, tenantSlug)
 	if err != nil {
 		return memberResponse{}, err
@@ -980,7 +1093,7 @@ func (s *Service) LogOutcome(ctx context.Context, in logOutcomeInput) (outcomeRe
 	ctx, span := tracing.Start(ctx, "aco.Service.LogOutcome")
 	defer span.End()
 
-	mbrID := strings.TrimSpace(in.MbrID)
+	mbrID := NormalizeMemberID(in.MbrID)
 	if mbrID == "" {
 		return outcomeResponse{}, false, httpx.NewError(http.StatusBadRequest, "BAD_REQUEST", "mbr_id is required")
 	}
@@ -1250,11 +1363,11 @@ func (s *Service) GetRun(ctx context.Context, tenantSlug, publicID string) (runR
 		return runResponse{}, err
 	}
 	var r runResponse
-	err = s.db.QueryRow(ctx, `SELECT public_id::text, dataset, source, status, records_received,
+	err = s.db.QueryRow(ctx, `SELECT public_id::text, dataset, source, schema_version, status, records_received,
 		records_landed, records_duplicate, records_rejected, golden_changed,
 		COALESCE(last_error, ''), created_at, completed_at
 		FROM member_import_runs WHERE tenant_id = $1 AND public_id::text = $2`, t.ID, publicID).Scan(
-		&r.ID, &r.Dataset, &r.Source, &r.Status, &r.RecordsReceived, &r.RecordsLanded,
+		&r.ID, &r.Dataset, &r.Source, &r.SchemaVersion, &r.Status, &r.RecordsReceived, &r.RecordsLanded,
 		&r.RecordsDuplicate, &r.RecordsRejected, &r.GoldenChanged, &r.LastError,
 		&r.CreatedAt, &r.CompletedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1289,7 +1402,7 @@ func (s *Service) AdminStatus(ctx context.Context, tenantSlug string) (adminStat
 	if err != nil {
 		return out, fmt.Errorf("load admin counts: %w", err)
 	}
-	rows, err := s.db.Query(ctx, `SELECT public_id::text, dataset, source, status, records_received,
+	rows, err := s.db.Query(ctx, `SELECT public_id::text, dataset, source, schema_version, status, records_received,
 		records_landed, records_duplicate, records_rejected, golden_changed,
 		COALESCE(last_error, ''), created_at, completed_at
 		FROM member_import_runs WHERE tenant_id = $1 ORDER BY id DESC LIMIT 50`, t.ID)
@@ -1301,7 +1414,7 @@ func (s *Service) AdminStatus(ctx context.Context, tenantSlug string) (adminStat
 	for rows.Next() {
 		var r runResponse
 		r.Tenant = t.Slug
-		if err := rows.Scan(&r.ID, &r.Dataset, &r.Source, &r.Status, &r.RecordsReceived,
+		if err := rows.Scan(&r.ID, &r.Dataset, &r.Source, &r.SchemaVersion, &r.Status, &r.RecordsReceived,
 			&r.RecordsLanded, &r.RecordsDuplicate, &r.RecordsRejected, &r.GoldenChanged,
 			&r.LastError, &r.CreatedAt, &r.CompletedAt); err != nil {
 			return out, err
@@ -1312,6 +1425,10 @@ func (s *Service) AdminStatus(ctx context.Context, tenantSlug string) (adminStat
 		return out, err
 	}
 	out.CareManagers, err = s.CareManagers(ctx, t.Slug)
+	if err != nil {
+		return out, err
+	}
+	out.Reconciliation, err = s.reconciliation(ctx, t.ID)
 	if err != nil {
 		return out, err
 	}
@@ -1332,6 +1449,31 @@ func (s *Service) AdminStatus(ctx context.Context, tenantSlug string) (adminStat
 		out.Rejections = append(out.Rejections, r)
 	}
 	return out, rejRows.Err()
+}
+
+// reconciliation counts v1 vs v2 coverage after reprocessing so operators can
+// see overlap, v2-only arrivals and that no golden record was split by key.
+func (s *Service) reconciliation(ctx context.Context, tenantID int64) (reconciliationResponse, error) {
+	var r reconciliationResponse
+	err := s.db.QueryRow(ctx, `SELECT
+		(SELECT count(DISTINCT mbr_id) FROM raw_member_records WHERE tenant_id=$1 AND schema_version='v1')::int,
+		(SELECT count(DISTINCT mbr_id) FROM raw_member_records WHERE tenant_id=$1 AND schema_version='v2')::int,
+		(SELECT count(*) FROM (
+			SELECT DISTINCT mbr_id FROM raw_member_records WHERE tenant_id=$1 AND schema_version='v1'
+			INTERSECT
+			SELECT DISTINCT mbr_id FROM raw_member_records WHERE tenant_id=$1 AND schema_version='v2') x)::int,
+		(SELECT count(*) FROM raw_member_records WHERE tenant_id=$1 AND schema_version='v1')::int,
+		(SELECT count(*) FROM raw_member_records WHERE tenant_id=$1 AND schema_version='v2')::int,
+		(SELECT count(*) FROM golden_members WHERE tenant_id=$1)::int,
+		(SELECT count(DISTINCT care_manager) FROM golden_members WHERE tenant_id=$1)::int`, tenantID).Scan(
+		&r.V1Members, &r.V2Members, &r.OverlapMembers, &r.V1RawRows, &r.V2RawRows,
+		&r.GoldenMembers, &r.CareManagers)
+	if err != nil {
+		return r, fmt.Errorf("load reconciliation: %w", err)
+	}
+	r.V2OnlyMembers = r.V2Members - r.OverlapMembers
+	r.V1OnlyMembers = r.V1Members - r.OverlapMembers
+	return r, nil
 }
 
 // Ping verifies database connectivity for the readiness probe.

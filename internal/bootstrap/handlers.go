@@ -12,9 +12,10 @@ type Handlers struct {
 func (a *App) initHandlers() Handlers {
 	idem := idempotency.NewService()
 	acoService := aco.NewService(a.DB, idem, map[string]int{
-		aco.SourceMembers: 20,
-		aco.SourceClaims:  10,
-		aco.SourceOutcome: 30,
+		aco.SourceMembersV2: 25,
+		aco.SourceMembers:   20,
+		aco.SourceClaims:    10,
+		aco.SourceOutcome:   30,
 	})
 	return Handlers{
 		ACO: aco.NewHandler(acoService),

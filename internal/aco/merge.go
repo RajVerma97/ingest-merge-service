@@ -8,11 +8,12 @@ import (
 )
 
 type rawMember struct {
-	ID           int64
-	Source       string
-	EventTime    time.Time
-	SnapshotDate *time.Time
-	Row          memberRow
+	ID               int64
+	Source           string
+	EventTime        time.Time
+	ConsentEventTime *time.Time
+	SnapshotDate     *time.Time
+	Row              memberRow
 }
 
 type rawClaim struct {
@@ -211,7 +212,7 @@ func mergeMember(rows []rawMember, claims []rawClaim, outcomes []rawOutcome, pri
 			if err != nil {
 				continue
 			}
-			meta := pickMeta{RawID: r.ID, Source: r.Source, Priority: priorityFor(priorities, r.Source), EventTime: r.EventTime}
+			meta := pickMeta{RawID: r.ID, Source: r.Source, Priority: priorityFor(priorities, r.Source), EventTime: t.UTC()}
 			if ok, reason := betterCandidate(meta.EventTime, meta.Priority, meta.RawID, bestMeta, hasBest); ok {
 				meta.Reason = reason
 				bestMeta, bestAt, hasBest = meta, t.UTC(), true
@@ -287,10 +288,16 @@ func mergeMember(rows []rawMember, claims []rawClaim, outcomes []rawOutcome, pri
 		revoked := false
 		for _, r := range rows {
 			consent := strings.ToLower(strings.TrimSpace(r.Row.OutreachConsent))
-			if consent == "" {
+			// Empty and "unknown"/NOT_RECORDED are not recorded values: they
+			// never overwrite a populated consent (e.g. v1 granted).
+			if consent == "" || consent == "unknown" {
 				continue
 			}
-			meta := pickMeta{RawID: r.ID, Source: r.Source, Priority: priorityFor(priorities, r.Source), EventTime: r.EventTime}
+			consentTime := r.EventTime
+			if r.ConsentEventTime != nil {
+				consentTime = *r.ConsentEventTime
+			}
+			meta := pickMeta{RawID: r.ID, Source: r.Source, Priority: priorityFor(priorities, r.Source), EventTime: consentTime}
 			if consent == "revoked" {
 				if !revoked || betterRevoked(meta, revokedMeta) {
 					revoked, revokedMeta = true, meta

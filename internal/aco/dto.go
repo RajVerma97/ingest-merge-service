@@ -3,6 +3,7 @@ package aco
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/RajVerma97/golang-boilerplate/internal/httpx"
@@ -14,9 +15,13 @@ const (
 	DatasetMembers = "members"
 	DatasetClaims  = "claims"
 
-	SourceMembers = "members_api"
-	SourceClaims  = "claims_api"
-	SourceOutcome = "outreach_outcome"
+	SourceMembers   = "members_api"
+	SourceMembersV2 = "members_api_v2"
+	SourceClaims    = "claims_api"
+	SourceOutcome   = "outreach_outcome"
+
+	SchemaV1 = "v1"
+	SchemaV2 = "v2"
 
 	StatusPending   = "PENDING"
 	StatusRunning   = "RUNNING"
@@ -53,6 +58,147 @@ type memberRow struct {
 	DeceasedDate       *string  `json:"deceased_date"`
 }
 
+// memberRowV2 mirrors the Northstar v2 export shape; ingest translates it into
+// the canonical internal memberRow so the merge and storage stay shared.
+type memberRowV2 struct {
+	MemberKey string `json:"member_key"`
+	Name      struct {
+		Given  string `json:"given"`
+		Family string `json:"family"`
+	} `json:"name"`
+	Sex       string `json:"sex"`
+	BirthYear *int   `json:"birth_year"`
+	Lang      string `json:"lang"`
+	Contact   *struct {
+		Phone *string `json:"phone"`
+	} `json:"contact"`
+	AssignedCM string `json:"assigned_cm"`
+	Risk       *struct {
+		Score *float64 `json:"score"`
+	} `json:"risk"`
+	CareGaps  []string `json:"care_gaps"`
+	LastTouch *struct {
+		At      *string `json:"at"`
+		Outcome *string `json:"outcome"`
+	} `json:"last_touch"`
+	Consent *struct {
+		Outreach  string  `json:"outreach"`
+		UpdatedAt *string `json:"updated_at"`
+	} `json:"consent"`
+	Vital *struct {
+		DeceasedOn *string `json:"deceased_on"`
+	} `json:"vital"`
+	RecordUpdatedAt *string `json:"record_updated_at"`
+}
+
+// NormalizeMemberID canonicalises member identifiers: v2 says case is not
+// guaranteed, so v1 and v2 rows for the same person must merge under one key.
+func NormalizeMemberID(s string) string {
+	return strings.ToUpper(strings.TrimSpace(s))
+}
+
+type memberRowV2Meta struct {
+	RecordUpdatedAt  time.Time
+	ConsentEventTime time.Time
+}
+
+// toCanonical translates one v2 row into the internal v1-shaped memberRow so
+// both versions share the same merge rules and storage. Empty/null v2 values
+// stay empty so they never overwrite a populated v1 value.
+func (r memberRowV2) toCanonical() (memberRow, memberRowV2Meta, string) {
+	var meta memberRowV2Meta
+	var out memberRow
+	out.MbrID = NormalizeMemberID(r.MemberKey)
+	if out.MbrID == "" {
+		return out, meta, "missing_member_key"
+	}
+	out.FirstName = strings.TrimSpace(r.Name.Given)
+	out.LastName = strings.TrimSpace(r.Name.Family)
+	out.Sex = strings.TrimSpace(r.Sex)
+	out.BirthYear = r.BirthYear
+	out.PreferredLanguage = strings.TrimSpace(r.Lang)
+	if r.Contact != nil && r.Contact.Phone != nil {
+		out.Phone = strings.TrimSpace(*r.Contact.Phone)
+	}
+	out.CareManager = strings.TrimSpace(r.AssignedCM)
+	if out.CareManager == "" {
+		return out, meta, "missing_care_manager"
+	}
+	if r.Risk == nil || r.Risk.Score == nil {
+		return out, meta, "missing_risk_score"
+	}
+	out.RiskScore = r.Risk.Score
+	out.OpenGaps = r.CareGaps
+	if r.LastTouch != nil {
+		if r.LastTouch.At != nil && strings.TrimSpace(*r.LastTouch.At) != "" {
+			t, err := time.Parse(time.RFC3339, strings.TrimSpace(*r.LastTouch.At))
+			if err != nil {
+				return out, meta, "invalid_last_contact_at"
+			}
+			v := t.UTC().Format(time.RFC3339)
+			out.LastContactAt = &v
+		}
+		if r.LastTouch.Outcome != nil && strings.TrimSpace(*r.LastTouch.Outcome) != "" {
+			v := strings.TrimSpace(*r.LastTouch.Outcome)
+			out.LastContactOutcome = &v
+		}
+	}
+	switch {
+	case r.Consent == nil || strings.TrimSpace(r.Consent.Outreach) == "":
+		out.OutreachConsent = "unknown"
+	default:
+		switch strings.ToUpper(strings.TrimSpace(r.Consent.Outreach)) {
+		case "OPT_IN":
+			out.OutreachConsent = "granted"
+		case "OPT_OUT":
+			out.OutreachConsent = "revoked"
+		case "NOT_RECORDED":
+			out.OutreachConsent = "unknown"
+		default:
+			return out, meta, "invalid_outreach_consent"
+		}
+	}
+	if r.RecordUpdatedAt == nil || strings.TrimSpace(*r.RecordUpdatedAt) == "" {
+		return out, meta, "missing_record_updated_at"
+	}
+	ru, err := time.Parse(time.RFC3339, strings.TrimSpace(*r.RecordUpdatedAt))
+	if err != nil {
+		return out, meta, "invalid_record_updated_at"
+	}
+	meta.RecordUpdatedAt = ru.UTC()
+	meta.ConsentEventTime = meta.RecordUpdatedAt
+	if r.Consent != nil && r.Consent.UpdatedAt != nil && strings.TrimSpace(*r.Consent.UpdatedAt) != "" {
+		ct, err := time.Parse(time.RFC3339, strings.TrimSpace(*r.Consent.UpdatedAt))
+		if err != nil {
+			return out, meta, "invalid_consent_updated_at"
+		}
+		meta.ConsentEventTime = ct.UTC()
+	}
+	if r.Vital != nil && r.Vital.DeceasedOn != nil && strings.TrimSpace(*r.Vital.DeceasedOn) != "" {
+		d := strings.TrimSpace(*r.Vital.DeceasedOn)
+		if _, err := time.Parse("2006-01-02", d); err != nil {
+			return out, meta, "invalid_deceased_date"
+		}
+		out.DeceasedDate = &d
+	}
+	return out, meta, ""
+}
+
+type membersPageV1 struct {
+	SnapshotDate string            `json:"snapshot_date"`
+	Page         int               `json:"page"`
+	PageSize     int               `json:"page_size"`
+	TotalPages   int               `json:"total_pages"`
+	Data         []json.RawMessage `json:"data"`
+}
+
+type membersPageV2 struct {
+	SchemaVersion string            `json:"schema_version"`
+	Page          int               `json:"page"`
+	TotalPages    int               `json:"total_pages"`
+	Members       []json.RawMessage `json:"members"`
+}
+
 type membersPage struct {
 	SnapshotDate string            `json:"snapshot_date"`
 	Page         int               `json:"page"`
@@ -78,6 +224,7 @@ type runResponse struct {
 	Tenant           string     `json:"tenant"`
 	Dataset          string     `json:"dataset"`
 	Source           string     `json:"source"`
+	SchemaVersion    string     `json:"schema_version,omitempty"`
 	Status           string     `json:"status"`
 	RecordsReceived  int        `json:"records_received"`
 	RecordsLanded    int        `json:"records_landed"`
@@ -248,10 +395,23 @@ type rejectionResponse struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type reconciliationResponse struct {
+	V1Members      int `json:"v1_members"`
+	V2Members      int `json:"v2_members"`
+	OverlapMembers int `json:"overlap_members"`
+	V2OnlyMembers  int `json:"v2_only_members"`
+	V1OnlyMembers  int `json:"v1_only_members"`
+	V1RawRows      int `json:"v1_raw_rows"`
+	V2RawRows      int `json:"v2_raw_rows"`
+	GoldenMembers  int `json:"golden_members"`
+	CareManagers   int `json:"care_managers"`
+}
+
 type adminStatusResponse struct {
-	Tenant       string               `json:"tenant"`
-	Counts       countsResponse       `json:"counts"`
-	Runs         []runResponse        `json:"runs"`
-	CareManagers []careManagerSummary `json:"care_managers"`
-	Rejections   []rejectionResponse  `json:"rejections,omitempty"`
+	Tenant         string                 `json:"tenant"`
+	Counts         countsResponse         `json:"counts"`
+	Runs           []runResponse          `json:"runs"`
+	CareManagers   []careManagerSummary   `json:"care_managers"`
+	Rejections     []rejectionResponse    `json:"rejections,omitempty"`
+	Reconciliation reconciliationResponse `json:"reconciliation"`
 }
